@@ -93,6 +93,8 @@ pub enum Input {
     Pad { id: u8, state: PadState },
     PadRemove { id: u8 },
     ReleaseAll,
+    /// Secure attention sequence on the host (through the SYSTEM helper). Appended: keep last.
+    CtrlAltDel,
 }
 
 /// XInput gamepad snapshot.

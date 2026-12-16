@@ -43,6 +43,7 @@ enum Req {
     Status,
     Frame { monitor: u8 },
     Input(Vec<RawIn>),
+    CtrlAltDel,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -111,6 +112,13 @@ impl Link {
         match self.call(&Req::Frame { monitor })? {
             Resp::Frame { w, h, bgra } => Ok(Some((w as usize, h as usize, bgra))),
             Resp::NoFrame => Ok(None),
+            Resp::Err(e) => bail!(e),
+            r => bail!("unexpected {r:?}"),
+        }
+    }
+    pub fn ctrl_alt_del(&mut self) -> Result<()> {
+        match self.call(&Req::CtrlAltDel)? {
+            Resp::Ok => Ok(()),
             Resp::Err(e) => bail!(e),
             r => bail!("unexpected {r:?}"),
         }
@@ -340,6 +348,28 @@ fn follow_input_desktop() -> Option<String> {
     }
 }
 
+/// Ctrl+Alt+Del via sas.dll's SendSAS (runs as SYSTEM). Windows only honours it when the
+/// SoftwareSASGeneration policy lets services generate it, so that bit gets switched on first.
+fn send_sas() -> Result<()> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::Registry::*;
+    unsafe {
+        let key = HSTRING::from(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+        let name = HSTRING::from("SoftwareSASGeneration");
+        let (mut v, mut n) = (0u32, 4u32);
+        let _ = RegGetValueW(HKEY_LOCAL_MACHINE, &key, &name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut n));
+        if v & 1 == 0 {
+            let nv = v | 1; // 1 = services; keeps 2 (Ease of Access) if it was set
+            RegSetKeyValueW(HKEY_LOCAL_MACHINE, &key, &name, REG_DWORD.0, Some(&nv as *const u32 as _), 4).ok().context("allowing SendSAS")?;
+        }
+        let lib = LoadLibraryW(&HSTRING::from("sas.dll")).context("sas.dll")?;
+        let f = GetProcAddress(lib, windows::core::s!("SendSAS")).context("SendSAS missing")?;
+        let send: extern "system" fn(windows::core::BOOL) = std::mem::transmute(f);
+        send(false.into()); // FALSE = not an Ease of Access app
+    }
+    Ok(())
+}
+
 fn exe_of(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -438,6 +468,10 @@ fn serve(f: &mut std::fs::File) {
                     None => Resp::Err("can't capture this desktop".into()),
                 }
             }
+            Req::CtrlAltDel => match send_sas() {
+                Ok(()) => Resp::Ok,
+                Err(e) => Resp::Err(format!("{e:#}")),
+            },
             Req::Input(list) => {
                 if follow_input_desktop().is_some() {
                     let ins: Vec<INPUT> = list

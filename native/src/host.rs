@@ -485,7 +485,7 @@ impl HostRef {
                 on_input: Box::new(move |i| {
                     let Some(sh) = w1.upgrade() else { return };
                     let allowed = match i {
-                        Input::Key { .. } => perms.keyboard,
+                        Input::Key { .. } | Input::CtrlAltDel => perms.keyboard,
                         Input::Pad { .. } | Input::PadRemove { .. } => perms.gamepad,
                         Input::ReleaseAll => true,
                         _ => perms.mouse,
@@ -700,12 +700,19 @@ fn on_packet(sh: &Arc<Shared>, idx: usize, from: SocketAddr, pkt: &[u8]) {
         }
         Msg::Input(i) => {
             let allowed = match i {
-                Input::Key { .. } => perms.keyboard,
+                Input::Key { .. } | Input::CtrlAltDel => perms.keyboard,
                 Input::Pad { .. } | Input::PadRemove { .. } => perms.gamepad,
                 Input::ReleaseAll => true,
                 _ => perms.mouse, // moves, buttons, wheel
             };
-            if allowed {
+            if allowed && i == Input::CtrlAltDel {
+                // Only Windows' own SendSAS can do this, and only from the SYSTEM helper.
+                let r = sh.helper_in.lock().unwrap().as_mut().map(|l| l.ctrl_alt_del());
+                crate::plog!("host: Ctrl+Alt+Del from a guest: {r:?}");
+                if !matches!(r, Some(Ok(()))) {
+                    reply(&Msg::Info("Ctrl+Alt+Del needs the lock-screen helper on the host PC (Settings on that PC).".into()));
+                }
+            } else if allowed {
                 let mut inj = sh.injector.lock().unwrap();
                 inj.apply(sid, i);
                 if let (Input::Pad { .. }, Some(note)) = (i, inj.gamepad_status()) {

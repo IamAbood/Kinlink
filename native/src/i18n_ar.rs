@@ -377,6 +377,7 @@ pub fn get(en: &str) -> Option<&'static str> {
         "Every screen at once, side by side" => "كل الشاشات معًا جنبًا إلى جنب",
         "Games" => "الألعاب",
         "Start a game installed on that PC (Steam, Epic)" => "شغّل لعبة مثبتة على ذلك الجهاز (Steam و Epic)",
+        "Sends Ctrl+Alt+Del to that PC (to unlock it or open the security screen)" => "يرسل Ctrl+Alt+Del إلى ذلك الجهاز (لفتح القفل أو شاشة الأمان)",
         "Terminal" => "الطرفية",
         "Run commands on that PC" => "نفّذ أوامر على ذلك الجهاز",
         "Games on that PC" => "الألعاب على ذلك الجهاز",

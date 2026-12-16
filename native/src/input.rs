@@ -218,6 +218,7 @@ impl Injector {
                 self.order.retain(|k| *k != (g, id));
             }
             Input::ReleaseAll => self.release(g),
+            Input::CtrlAltDel => {} // host.rs sends it through the helper
         }
     }
 

@@ -839,6 +839,9 @@ or have permission to use."), 11.5, t::MUTED());
                         }
                     });
                 }
+                if ui.add(egui::Button::new(RichText::new("Ctrl+Alt+Del").font(egui::FontId::new(13.0, t::bold()))).min_size(egui::vec2(320.0, 40.0))).clicked() {
+                    act = Some("Ctrl+Alt+Del");
+                }
                 egui::Frame::NONE.fill(t::BG()).corner_radius(9.0).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(format!("{:.0} fps · {:.0} ms · {:.1} Mbps", stats.fps, stats.rtt_ms, stats.mbps)).monospace().size(11.0).color(t::MUTED()));
@@ -880,6 +883,7 @@ or have permission to use."), 11.5, t::MUTED());
             Some("Back") => self.key(0x0E, false),
             Some("Win") => self.key(0x5B, true),
             Some("Alt+Tab") => self.combo(&[(0x38, false), (0x0F, false)]),
+            Some("Ctrl+Alt+Del") => self.send(Input::CtrlAltDel),
             Some("Copy") => self.combo(&[(0x1D, false), (0x2E, false)]),
             Some("Paste") => self.combo(&[(0x1D, false), (0x2F, false)]),
             Some("Left") => self.key(0x4B, true),

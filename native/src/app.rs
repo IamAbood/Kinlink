@@ -1402,6 +1402,9 @@ impl App {
                             c.list_games();
                         }
                     }
+                    if t::tile(ui, Icon::Keyboard, "Ctrl+Alt+Del", None, w).on_hover_text(tr("Sends Ctrl+Alt+Del to that PC (to unlock it or open the security screen)")).clicked() {
+                        c.input(Input::CtrlAltDel);
+                    }
                 });
                 // stream settings
                 egui::Grid::new("ov").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
