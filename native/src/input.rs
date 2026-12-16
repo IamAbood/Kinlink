@@ -206,6 +206,8 @@ impl Injector {
                 }
             }
             Input::Key { scan, ext, down } => {
+                // Windows' keyboard hook flags Right Shift as extended, but E0 36 isn't Shift: drop it.
+                let ext = ext && scan != 0x36;
                 let h = self.held.entry(g).or_default();
                 if down { h.keys.insert((scan, ext)) } else { h.keys.remove(&(scan, ext)) };
                 self.out(&[key(scan, ext, down)]);
@@ -406,6 +408,13 @@ mod tests {
         assert_eq!(inj.held[&2].keys.len(), 1, "guest 2 keeps its keys");
         inj.release_everyone();
         assert!(inj.held.is_empty());
+    }
+
+    #[test]
+    fn right_shift_not_extended() {
+        let mut inj = Injector { dry: true, ..Default::default() };
+        inj.apply(1, Input::Key { scan: 0x36, ext: true, down: true });
+        assert!(inj.held[&1].keys.contains(&(0x36, false)));
     }
 
     #[test]

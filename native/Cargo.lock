@@ -3295,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "pclone"
-version = "0.35.0-beta"
+version = "0.35.2-beta"
 dependencies = [
  "aes-gcm",
  "anyhow",
