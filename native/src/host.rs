@@ -112,6 +112,9 @@ struct Shared {
     voice: Mutex<Option<crate::voice::Voice>>,
     /// Connection to the lock-screen helper (only while guests are connected).
     helper: Arc<Mutex<Option<crate::syshelper::Link>>>,
+    /// A second link just for mouse/keyboard: the video link is busy almost all the time on the
+    /// lock screen (each frame request waits up to 100 ms), which starved input.
+    helper_in: Arc<Mutex<Option<crate::syshelper::Link>>>,
     /// Guests watching from a browser (see web.rs).
     web: Mutex<Vec<WebGuest>>,
 }
@@ -250,9 +253,10 @@ impl Host {
             upnp_ext: Mutex::new(None),
             voice: Mutex::new(None),
             helper: Arc::new(Mutex::new(None)),
+            helper_in: Arc::new(Mutex::new(None)),
             web: Mutex::new(Vec::new()),
         });
-        sh.injector.lock().unwrap().helper = Some(sh.helper.clone());
+        sh.injector.lock().unwrap().helper = Some(sh.helper_in.clone());
         {
             // Host's microphone goes to every guest.
             let weak = Arc::downgrade(&sh);
@@ -869,6 +873,7 @@ fn video_loop(sh: Arc<Shared>) {
             enc = None;
             sent_shape = u32::MAX;
             *sh.helper.lock().unwrap() = None; // only talk to the helper during sessions
+            *sh.helper_in.lock().unwrap() = None;
             secure = false;
             if awake {
                 awake = false;
@@ -893,10 +898,14 @@ fn video_loop(sh: Arc<Shared>) {
         }
         crate::privacy::set(sh.sessions.lock().unwrap().iter().any(|s| s.perms.hide_screen));
         // Keep a helper link while guests are connected; ask it whether the secure desktop is up.
-        if sh.helper.lock().unwrap().is_none() && last_connect.elapsed() > Duration::from_secs(3) {
+        if last_connect.elapsed() > Duration::from_secs(3) {
             last_connect = Instant::now();
-            if let Ok(l) = crate::syshelper::Link::connect() {
-                *sh.helper.lock().unwrap() = Some(l);
+            for slot in [&sh.helper, &sh.helper_in] {
+                if slot.lock().unwrap().is_none() {
+                    if let Ok(l) = crate::syshelper::Link::connect() {
+                        *slot.lock().unwrap() = Some(l);
+                    }
+                }
             }
         }
         if last_check.elapsed() > Duration::from_millis(400) {
@@ -920,7 +929,7 @@ fn video_loop(sh: Arc<Shared>) {
                 last_nudge = Instant::now();
                 use crate::syshelper::RawIn;
                 let mv = |d| RawIn::Mouse { dx: d, dy: 0, data: 0, flags: MOUSEEVENTF_MOVE.0 };
-                if let Some(l) = sh.helper.lock().unwrap().as_mut() {
+                if let Some(l) = sh.helper_in.lock().unwrap().as_mut() {
                     let _ = l.input(vec![mv(1), mv(-1)]);
                 }
             }
