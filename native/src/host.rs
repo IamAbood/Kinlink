@@ -873,7 +873,10 @@ fn video_loop(sh: Arc<Shared>) {
             if awake {
                 awake = false;
                 crate::privacy::set(false);
-                unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+                unsafe {
+                    SetThreadExecutionState(ES_CONTINUOUS);
+                    windows::Win32::Media::timeEndPeriod(1);
+                }
             }
             thread::sleep(Duration::from_millis(50));
             continue;
@@ -882,7 +885,11 @@ fn video_loop(sh: Arc<Shared>) {
             // Keep the screen on while guests watch: otherwise the lock screen turns the display
             // off after a minute and guests only see black.
             awake = true;
-            unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+            // 1 ms timer: the default 15.6 ms makes capture waits overshoot by up to a frame (stutter).
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+                windows::Win32::Media::timeBeginPeriod(1);
+            }
         }
         crate::privacy::set(sh.sessions.lock().unwrap().iter().any(|s| s.perms.hide_screen));
         // Keep a helper link while guests are connected; ask it whether the secure desktop is up.
@@ -1188,6 +1195,9 @@ fn video_loop(sh: Arc<Shared>) {
         }
     }
     crate::privacy::set(false);
+    if awake {
+        unsafe { windows::Win32::Media::timeEndPeriod(1) };
+    }
 }
 
 // ---------------------------------------------------------------- audio / clipboard / upnp

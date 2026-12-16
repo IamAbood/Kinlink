@@ -2,8 +2,9 @@
 # Builds dist/Kinlink.apk. Needs: Android SDK + NDK 26, JDK 17, cargo-apk, rustup target aarch64-linux-android.
 set -e
 L="$(cygpath -u "$LOCALAPPDATA" 2>/dev/null || echo "$LOCALAPPDATA")"
-export ANDROID_HOME="$L/Android/Sdk"
-export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/26.3.11579264"
+# Use ANDROID_HOME if set (the SDK now lives on D:), else the default location; newest NDK installed.
+export ANDROID_HOME="$(cygpath -u "${ANDROID_HOME:-$L/Android/Sdk}" 2>/dev/null || echo "${ANDROID_HOME:-$L/Android/Sdk}")"
+export ANDROID_NDK_ROOT="$(ls -d "$ANDROID_HOME"/ndk/*/ | sort -V | tail -1)"
 export JAVA_HOME="$L/android-dev/jdk"
 export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
 KS="$L/android-dev/pclone-release.keystore"

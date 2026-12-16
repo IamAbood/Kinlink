@@ -53,6 +53,8 @@ pub struct Stats {
 /// Binds the client socket and learns its public address (STUN, ~1 s). Call off the UI thread.
 pub fn prepare_socket() -> std::io::Result<(UdpSocket, Vec<SocketAddr>)> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
+    // The OS default (64 KB on Windows) overflows on one keyframe burst: lost frames, keyframe loops.
+    let _ = socket2::SockRef::from(&sock).set_recv_buffer_size(4 << 20);
     let port = sock.local_addr()?.port();
     let mut cands = Vec::new();
     match crate::stun::query(&sock, Duration::from_millis(1500)) {

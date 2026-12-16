@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "pclone-android"
-version = "0.35.0-beta"
+version = "0.35.1-beta"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -2060,6 +2060,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "unicode-bidi",
  "ureq",
  "webpki-roots",

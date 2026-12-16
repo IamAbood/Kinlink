@@ -76,8 +76,6 @@ pub struct Capturer {
     staging: Option<ID3D11Texture2D>,
     pub width: usize,
     pub height: usize,
-    /// Last desktop image (BGRA, tightly packed).
-    clean: Vec<u8>,
     cursor: Cursor,
 }
 
@@ -116,7 +114,6 @@ impl Capturer {
                 staging: None,
                 width: w,
                 height: h,
-                clean: vec![0; w * h * 4],
                 cursor: Cursor::default(),
             })
         }
@@ -133,18 +130,13 @@ impl Capturer {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Change::default()),
                 Err(e) => bail!("capture lost: {e}"),
             }
-            let result = self.process(&info, res);
+            let result = self.process(&info, res, out);
             let _ = self.dup.ReleaseFrame();
-            let ch = result?;
-            if ch.image {
-                out.clear();
-                out.extend_from_slice(&self.clean);
-            }
-            Ok(ch)
+            result
         }
     }
 
-    unsafe fn process(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>) -> Result<Change> {
+    unsafe fn process(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>, out: &mut Vec<u8>) -> Result<Change> {
         let mut ch = Change::default();
         if info.LastMouseUpdateTime != 0 {
             let p = info.PointerPosition;
@@ -163,7 +155,7 @@ impl Capturer {
         if info.LastPresentTime != 0 {
             if let Some(res) = res {
                 let tex: ID3D11Texture2D = res.cast()?;
-                self.copy_image(&tex)?;
+                self.copy_image(&tex, out)?;
                 ch.image = true;
             }
         }
@@ -239,7 +231,7 @@ impl Capturer {
         Some(CursorImage { w: w as u16, h: h as u16, hx: si.HotSpot.x.max(0) as u16, hy: si.HotSpot.y.max(0) as u16, rgba })
     }
 
-    unsafe fn copy_image(&mut self, tex: &ID3D11Texture2D) -> Result<()> {
+    unsafe fn copy_image(&mut self, tex: &ID3D11Texture2D, out: &mut Vec<u8>) -> Result<()> {
         if self.staging.is_none() {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: self.width as u32,
@@ -262,9 +254,10 @@ impl Capturer {
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         self.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
         let row = self.width * 4;
+        out.resize(row * self.height, 0);
         for y in 0..self.height {
             let src = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row);
-            self.clean[y * row..(y + 1) * row].copy_from_slice(src);
+            out[y * row..(y + 1) * row].copy_from_slice(src);
         }
         self.ctx.Unmap(staging, 0);
         Ok(())

@@ -29,7 +29,6 @@ pub struct HwEncoder {
     provides_samples: bool,
     out_size: u32,
     seq_header: Vec<u8>,
-    nv12: Vec<u8>,
     name: String,
 }
 
@@ -152,7 +151,6 @@ impl HwEncoder {
             provides_samples,
             out_size: info.cbSize.max((w * h) as u32),
             seq_header,
-            nv12: vec![0; w * h * 3 / 2],
             name,
         })
     }
@@ -256,7 +254,6 @@ fn starts_with_sps(d: &[u8]) -> bool {
 
 impl VideoEncoder for HwEncoder {
     fn encode(&mut self, bgra: &[u8], force_key: bool) -> Result<(Vec<u8>, bool)> {
-        bgra_to_nv12(bgra, self.w, self.h, &mut self.nv12);
         let (mut out, mut key) = (Vec::new(), false);
         unsafe {
             // Wait (briefly) until the MFT asks for input.
@@ -275,12 +272,13 @@ impl VideoEncoder for HwEncoder {
                 }
             }
             let sample = MFCreateSample()?;
-            let mb = MFCreateMemoryBuffer(self.nv12.len() as u32)?;
+            let n = self.w * self.h * 3 / 2;
+            let mb = MFCreateMemoryBuffer(n as u32)?;
             let mut p = std::ptr::null_mut();
             mb.Lock(&mut p, None, None)?;
-            std::ptr::copy_nonoverlapping(self.nv12.as_ptr(), p, self.nv12.len());
+            bgra_to_nv12(bgra, self.w, self.h, std::slice::from_raw_parts_mut(p, n)); // straight in, no extra copy
             mb.Unlock()?;
-            mb.SetCurrentLength(self.nv12.len() as u32)?;
+            mb.SetCurrentLength(n as u32)?;
             sample.AddBuffer(&mb)?;
             let dur = 10_000_000 / self.fps as i64;
             sample.SetSampleTime(self.frame_no * dur)?;
