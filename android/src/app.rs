@@ -130,7 +130,7 @@ impl App {
         if let Some(id) = Identity::load() {
             app.start_signal(id);
         }
-        crate::mic::ask_notifications();
+        crate::mic::ask_notifications(&app.android);
         check_for_update(app.update.clone(), app.waker());
         app
     }
@@ -626,7 +626,7 @@ or have permission to use."), 11.5, t::MUTED());
                         self.add_input.clear();
                     }
                     if self.scan.is_none() && ui.add(egui::Button::new(tr("Scan")).min_size(egui::vec2(70.0, 40.0))).clicked() {
-                        if crate::mic::ensure_perm("android.permission.CAMERA") {
+                        if crate::mic::ensure_perm(&self.android, "android.permission.CAMERA") {
                             self.message = None;
                             self.scan = Some(crate::scan::start(self.waker()));
                         } else {
@@ -829,6 +829,9 @@ or have permission to use."), 11.5, t::MUTED());
                 if let Some(e) = mic_err {
                     ui.colored_label(t::DANGER(), e);
                 }
+                if let Some(m) = &self.message {
+                    ui.label(m);
+                }
                 let kw = (320.0 - 3.0 * 6.0) / 4.0;
                 for row in [["Esc", "Tab", "Enter", "Back"], ["Win", "Alt+Tab", "Copy", "Paste"], ["Left", "Up", "Down", "Right"]] {
                     ui.horizontal(|ui| {
@@ -863,7 +866,8 @@ or have permission to use."), 11.5, t::MUTED());
                 if let Some(c) = &self.client {
                     if c.mic_on() {
                         c.set_mic(false);
-                    } else if crate::mic::ensure_mic() {
+                    } else if crate::mic::ensure_perm(&self.android, "android.permission.RECORD_AUDIO") {
+                        self.message = None;
                         c.set_mic(true); // use headphones, or the PC hears itself
                     } else {
                         self.message = Some(tl("Allow the microphone, then tap Mic again"));

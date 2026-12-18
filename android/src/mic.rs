@@ -1,35 +1,41 @@
 //! Android asks the user before any app can use the microphone (runtime permission).
 use jni::objects::{JObject, JValue};
+use winit::platform::android::activity::AndroidApp;
 use jni::{jni_sig, jni_str, JavaVM};
 
-/// True if the microphone is already allowed. Otherwise shows Android's "Allow Kinlink to record
-/// audio?" prompt and returns false (tap Mic again after allowing).
-pub fn ensure_mic() -> bool {
-    ensure_perm("android.permission.RECORD_AUDIO")
-}
-
 /// True if the permission is already allowed; otherwise shows Android's prompt and returns false.
-pub fn ensure_perm(name: &str) -> bool {
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) };
-    let r: Result<bool, jni::errors::Error> = vm.attach_current_thread(|env| {
-        // The activity is a global reference owned by the app; it's only borrowed here.
-        let activity = unsafe { JObject::from_raw(env, ctx.context().cast()) };
+/// The ndk_context object is the Application, which can't show prompts: that needs the Activity,
+/// on the Java UI thread.
+pub fn ensure_perm(app: &AndroidApp, name: &'static str) -> bool {
+    let granted = with_env(|env| {
+        let ctx = unsafe { JObject::from_raw(env, ndk_context::android_context().context().cast()) };
         let perm = env.new_string(name)?;
-        let granted = env
-            .call_method(&activity, jni_str!("checkSelfPermission"), jni_sig!("(Ljava/lang/String;)I"), &[JValue::Object(&perm)])?
-            .i()?
-            == 0;
-        if !granted {
+        Ok(env.call_method(&ctx, jni_str!("checkSelfPermission"), jni_sig!("(Ljava/lang/String;)I"), &[JValue::Object(&perm)])?.i()? == 0)
+    });
+    match granted {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(e) => log::error!("{name} check: {e}"),
+    }
+    let activity = app.activity_as_ptr() as usize;
+    app.run_on_java_main_thread(Box::new(move || {
+        let r = with_env(|env| {
+            let activity = unsafe { JObject::from_raw(env, activity as jni::sys::jobject) };
+            let perm = env.new_string(name)?;
             let arr = env.new_object_array(1, jni_str!("java/lang/String"), &perm)?;
             env.call_method(&activity, jni_str!("requestPermissions"), jni_sig!("([Ljava/lang/String;I)V"), &[JValue::Object(&arr), JValue::Int(1)])?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            log::error!("{name} prompt: {e}");
         }
-        Ok(granted)
-    });
-    r.unwrap_or_else(|e| {
-        log::error!("{name} permission: {e}");
-        false
-    })
+    }));
+    false
+}
+
+fn with_env<T>(f: impl FnOnce(&mut jni::Env) -> Result<T, jni::errors::Error>) -> Result<T, jni::errors::Error> {
+    let vm = unsafe { JavaVM::from_raw(ndk_context::android_context().vm().cast()) };
+    vm.attach_current_thread(f)
 }
 
 /// Opens a web link in the phone's browser (Android Intent.ACTION_VIEW). Err = why it failed.
@@ -135,25 +141,10 @@ pub fn window_flags(activity: usize, add: i32, clear: i32) {
 }
 
 /// Asks for notification permission (Android 13+; older versions allow them by default).
-pub fn ask_notifications() {
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) };
-    let r: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
-        let sdk = env.get_static_field(jni_str!("android/os/Build$VERSION"), jni_str!("SDK_INT"), jni_sig!("I"))?.i()?;
-        if sdk < 33 {
-            return Ok(());
-        }
-        let activity = unsafe { JObject::from_raw(env, ctx.context().cast()) };
-        let perm = env.new_string("android.permission.POST_NOTIFICATIONS")?;
-        let granted = env.call_method(&activity, jni_str!("checkSelfPermission"), jni_sig!("(Ljava/lang/String;)I"), &[JValue::Object(&perm)])?.i()? == 0;
-        if !granted {
-            let arr = env.new_object_array(1, jni_str!("java/lang/String"), &perm)?;
-            env.call_method(&activity, jni_str!("requestPermissions"), jni_sig!("([Ljava/lang/String;I)V"), &[JValue::Object(&arr), JValue::Int(2)])?;
-        }
-        Ok(())
-    });
-    if let Err(e) = r {
-        log::error!("notification permission: {e}");
+pub fn ask_notifications(app: &AndroidApp) {
+    let sdk = with_env(|env| env.get_static_field(jni_str!("android/os/Build$VERSION"), jni_str!("SDK_INT"), jni_sig!("I"))?.i());
+    if sdk.is_ok_and(|v| v >= 33) {
+        ensure_perm(app, "android.permission.POST_NOTIFICATIONS");
     }
 }
 
