@@ -165,6 +165,7 @@ pub enum Icon {
     Keyboard,
     Gamepad,
     Qr,
+    Sound,
 }
 
 /// Draws a small line icon centered in `r`.
@@ -313,6 +314,11 @@ pub fn icon(p: &Painter, r: Rect, i: Icon, color: Color32) {
             arc(12.0, 10.0, 7.0, 0.0, 180.0);
             line((12.0, 17.0), (12.0, 22.0));
         }
+        Icon::Sound => {
+            p.add(egui::Shape::closed_line(vec![c(3.0, 9.0), c(7.0, 9.0), c(12.0, 4.5), c(12.0, 19.5), c(7.0, 15.0), c(3.0, 15.0)], st));
+            arc(12.0, 12.0, 4.5, -50.0, 50.0);
+            arc(12.0, 12.0, 8.5, -50.0, 50.0);
+        }
         Icon::Qr => {
             for (x, y) in [(3.0, 3.0), (14.0, 3.0), (3.0, 14.0)] {
                 p.rect_stroke(Rect::from_min_max(c(x, y), c(x + 7.0, y + 7.0)), 1.0 * s, st, egui::StrokeKind::Middle);
@@ -362,15 +368,21 @@ pub fn title(ui: &mut Ui, text: &str, sub: Option<&str>) {
 
 /// Filled violet button (optionally with an icon).
 pub fn primary(ui: &mut Ui, text: &str, icon_kind: Option<Icon>, enabled: bool) -> Response {
+    primary_min(ui, text, icon_kind, enabled, vec2(0.0, 36.0))
+}
+
+/// primary, at least `min` big (finger-sized buttons on the phone).
+pub fn primary_min(ui: &mut Ui, text: &str, icon_kind: Option<Icon>, enabled: bool, min: Vec2) -> Response {
     let font = FontId::new(13.5, bold());
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, Color32::WHITE);
     let iw = if icon_kind.is_some() { 20.0 } else { 0.0 };
-    let size = vec2(galley.size().x + 32.0 + iw, 36.0);
+    let inner = galley.size().x + iw;
+    let size = vec2((inner + 32.0).max(min.x), min.y);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let fill = if !enabled { LINE() } else if resp.is_pointer_button_down_on() { Color32::from_rgb(0x6A, 0x5A, 0xF0) } else if resp.hovered() { Color32::from_rgb(0x8E, 0x80, 0xFF) } else { ACCENT() };
     let p = ui.painter();
     p.rect_filled(rect, 10.0, fill);
-    let mut x = rect.min.x + 16.0;
+    let mut x = rect.center().x - inner / 2.0;
     let fg = if enabled { Color32::WHITE } else { MUTED() };
     if let Some(i) = icon_kind {
         icon(p, Rect::from_center_size(pos2(x + 7.0, rect.center().y), vec2(14.0, 14.0)), i, fg);

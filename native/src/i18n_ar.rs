@@ -3,6 +3,9 @@
 pub fn get(en: &str) -> Option<&'static str> {
     Some(match en {
         // ---- navigation & titles
+        "Add a friend" => "إضافة صديق",
+        "Picture" => "الصورة",
+        "PC keys" => "مفاتيح الحاسوب",
         "Friends" => "الأصدقاء",
         "On this network" => "على هذه الشبكة",
         "Guests see" => "يرى الضيوف",
@@ -243,7 +246,7 @@ pub fn get(en: &str) -> Option<&'static str> {
         "Pick a username. Friends add you with it." => "اختر اسم مستخدم. يضيفك أصدقاؤك به.",
         "By continuing you agree to the Terms of Use and Privacy Policy\n(github.com/IamAbood/Kinlink). Only connect to PCs you own\nor have permission to use." => "بالمتابعة فإنك توافق على شروط الاستخدام وسياسة الخصوصية\n(github.com/IamAbood/Kinlink). لا تتصل إلا بالأجهزة التي تملكها\nأو لديك إذن باستخدامها.",
         "Two different PCs answered for this ID: check the safety code." => "جهازان مختلفان ردّا على هذا المعرّف: تحقق من رمز الأمان.",
-        "No friends yet. Add your PC's name#tag above, then accept the request on the PC." => "لا يوجد أصدقاء بعد. أضف معرّف جهازك بالأعلى ثم اقبل الطلب على الجهاز.",
+        "No friends yet. Add your PC's name#tag below, then accept the request on the PC." => "لا يوجد أصدقاء بعد. أضف معرّف جهازك بالأسفل ثم اقبل الطلب على الجهاز.",
         "In a session: drag one finger to move the mouse, tap to click, two-finger tap to right-click, two fingers to scroll, hold then drag to drag." => "أثناء الجلسة: اسحب بإصبع لتحريك الماوس، انقر للضغط، انقر بإصبعين للزر الأيمن، مرر بإصبعين للتمرير، اضغط مطولًا ثم اسحب للسحب.",
         "Close" => "إغلاق",
         "Hide keyboard" => "إخفاء لوحة المفاتيح",

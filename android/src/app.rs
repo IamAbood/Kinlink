@@ -125,7 +125,9 @@ impl App {
         crate::theme::apply(&app.ctx);
         app.ctx.global_style_mut(|s| {
             s.spacing.button_padding = egui::vec2(14.0, 10.0);
-            s.spacing.interact_size.y = 40.0; // finger-sized
+            s.spacing.interact_size.y = 44.0; // finger-sized
+            s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+            s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
         });
         if let Some(id) = Identity::load() {
             app.start_signal(id);
@@ -516,7 +518,9 @@ or have permission to use."), 11.5, t::MUTED());
         let Some(sig) = self.signal.clone() else { return };
         let mut connect: Option<(Pub, String)> = None;
         let mut cancel = false;
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t::BG()).inner_margin(egui::Margin::symmetric(16, 10))).show(root, |ui| {
+        // Sideways: keep the column readable instead of stretching it across the screen.
+        let side = ((root.available_width() - 560.0) / 2.0).clamp(16.0, 120.0) as i8;
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t::BG()).inner_margin(egui::Margin::symmetric(side, 10))).show(root, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 ui.add_space(18.0);
@@ -528,16 +532,24 @@ or have permission to use."), 11.5, t::MUTED());
                 });
                 t::card().fill(t::FIELD()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    t::section(ui, &tr("Your ID"));
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.spacing_mut().interact_size.y = 20.0; // text rows, not buttons
+                    ui.horizontal(|ui| {
+                        t::section(ui, &tr("Your ID"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (text, color) = if sig.online() { (tr("Online"), t::MINT_SOFT()) } else { (tr("Connecting…"), t::MUTED()) };
+                            ui.label(RichText::new(text).size(12.0).color(color));
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(r.center(), 4.0, color);
+                        });
+                    });
                     ui.horizontal(|ui| {
                         let id = sig.id();
                         let (name, tag) = id.split_once('#').unwrap_or((&id, ""));
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.label(RichText::new(name).font(egui::FontId::new(17.0, t::bold())));
-                        ui.label(RichText::new(format!("#{tag}")).font(egui::FontId::new(17.0, t::bold())).color(t::ACCENT_SOFT()));
+                        ui.label(RichText::new(name).font(egui::FontId::new(18.0, t::bold())));
+                        ui.label(RichText::new(format!("#{tag}")).font(egui::FontId::new(18.0, t::bold())).color(t::ACCENT_SOFT()));
                     });
-                    ui.label(RichText::new(if sig.online() { "Online" } else { "Connecting…" }).size(12.0).color(if sig.online() { t::MINT_SOFT() } else { t::MUTED() }));
-                    ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(11.0).color(t::MUTED()));
                 });
                 let newer = self.update.lock().unwrap().clone();
                 if let Some(tag) = newer {
@@ -570,10 +582,13 @@ or have permission to use."), 11.5, t::MUTED());
                     ui.colored_label(egui::Color32::from_rgb(0xFF, 0xC9, 0x8A), crate::rtl::show(m));
                 }
                 if let Some(o) = &self.outgoing {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(trf("Waiting for {} to accept…", &[&o.name]));
-                        if ui.button(tr("Cancel")).clicked() {
+                    t::card().stroke(egui::Stroke::new(1.0, t::ACCENT_LINE())).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(trf("Waiting for {} to accept…", &[&o.name]));
+                        });
+                        if ui.add(egui::Button::new(tr("Cancel")).min_size(egui::vec2(ui.available_width(), 44.0))).clicked() {
                             cancel = true;
                         }
                     });
@@ -616,24 +631,6 @@ or have permission to use."), 11.5, t::MUTED());
                         self.scan_tex = None;
                     }
                 }
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.add_input).hint_text(tr("Add a friend: name#1234-ABCDEF")).desired_width(ui.available_width() - 170.0).margin(egui::vec2(12.0, 10.0)));
-                    if t::primary(ui, &tr("Add"), Some(Icon::Plus), true).clicked() {
-                        self.message = Some(match sig.add_friend(self.add_input.trim()) {
-                            Ok(()) => tlf("Request sent to {}", &[self.add_input.trim()]),
-                            Err(e) => e,
-                        });
-                        self.add_input.clear();
-                    }
-                    if self.scan.is_none() && ui.add(egui::Button::new(tr("Scan")).min_size(egui::vec2(70.0, 40.0))).clicked() {
-                        if crate::mic::ensure_perm(&self.android, "android.permission.CAMERA") {
-                            self.message = None;
-                            self.scan = Some(crate::scan::start(self.waker()));
-                        } else {
-                            self.message = Some(tl("Allow the camera, then tap Scan again"));
-                        }
-                    }
-                });
                 for (name, public) in sig.incoming() {
                     egui::Frame::NONE.fill(t::ACCENT_BG()).stroke(egui::Stroke::new(1.0, t::ACCENT_LINE())).corner_radius(12.0).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -667,7 +664,7 @@ or have permission to use."), 11.5, t::MUTED());
                 friends.sort_by_key(|(f, on)| (!on, f.display().to_lowercase()));
                 t::section(ui, &trf("Friends · {} online", &[&friends.iter().filter(|(_, o)| *o).count().to_string()]));
                 if friends.is_empty() {
-                    t::para(ui, &tl("No friends yet. Add your PC's name#tag above, then accept the request on the PC."), 14.0, t::SOFT());
+                    t::para(ui, &tl("No friends yet. Add your PC's name#tag below, then accept the request on the PC."), 14.0, t::SOFT());
                 }
                 for (f, online) in friends {
                     t::card().show(ui, |ui| {
@@ -676,20 +673,49 @@ or have permission to use."), 11.5, t::MUTED());
                             t::friend_avatar(ui, &f, Some(online), 42.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(RichText::new(crate::rtl::show(&f.display())).font(egui::FontId::new(15.0, t::bold())));
-                                ui.label(RichText::new(if online { "Online" } else { "Offline" }).size(12.0).color(if online { t::MINT_SOFT() } else { t::MUTED() }));
+                                // "name#tag" is too long for one line next to the button.
+                                let full = f.display();
+                                let (name, tag) = full.split_once('#').map(|(n, t)| (n, format!(" · #{t}"))).unwrap_or((&full, String::new()));
+                                ui.add_space(3.0);
+                                ui.label(RichText::new(crate::rtl::show(name)).font(egui::FontId::new(16.0, t::bold())));
+                                ui.label(RichText::new(format!("{}{tag}", if online { tr("Online") } else { tr("Offline") })).size(12.0).color(if online { t::MINT_SOFT() } else { t::MUTED() }));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let busy = self.outgoing.is_some();
-                                if online && t::primary(ui, &tr("Connect"), Some(Icon::Play), !busy).clicked() {
+                                if online && t::primary_min(ui, &tr("Connect"), Some(Icon::Play), !busy, egui::vec2(0.0, 46.0)).clicked() {
                                     connect = Some((f.public, f.id()));
                                 }
                             });
                         });
                     });
                 }
+                t::card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    t::section(ui, &tr("Add a friend"));
+                    ui.add(egui::TextEdit::singleline(&mut self.add_input).hint_text("name#1234-ABCDEF").desired_width(f32::INFINITY).margin(egui::vec2(12.0, 12.0)));
+                    ui.horizontal(|ui| {
+                        let half = egui::vec2((ui.available_width() - ui.spacing().item_spacing.x) / 2.0, 46.0);
+                        let typed = !self.add_input.trim().is_empty();
+                        if t::primary_min(ui, &tr("Add"), Some(Icon::Plus), typed, half).clicked() {
+                            self.message = Some(match sig.add_friend(self.add_input.trim()) {
+                                Ok(()) => tlf("Request sent to {}", &[self.add_input.trim()]),
+                                Err(e) => e,
+                            });
+                            self.add_input.clear();
+                        }
+                        if ui.add_enabled(self.scan.is_none(), egui::Button::new(tr("Scan")).min_size(half)).clicked() {
+                            if crate::mic::ensure_perm(&self.android, "android.permission.CAMERA") {
+                                self.message = None;
+                                self.scan = Some(crate::scan::start(self.waker()));
+                            } else {
+                                self.message = Some(tl("Allow the camera, then tap Scan again"));
+                            }
+                        }
+                    });
+                });
                 t::para(ui, &tl("In a session: drag one finger to move the mouse, tap to click, two-finger tap to right-click, two fingers to scroll, hold then drag to drag."), 12.0, t::MUTED());
                 ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(concat!("Kinlink v", env!("CARGO_PKG_VERSION"))).size(11.0).color(t::MUTED()));
                     ui.label(RichText::new(tr("Made by Abdulkareem Alsaou")).size(11.0).color(t::MUTED()));
                 });
             });
@@ -727,12 +753,12 @@ or have permission to use."), 11.5, t::MUTED());
             let (ox, oy, vs) = self.gfx.as_ref().map(|g| g.view_window()).unwrap_or((0.0, 0.0, 1.0));
             let (cx, cy) = ((self.cursor.0 - ox) / vs, (self.cursor.1 - oy) / vs);
             let p = egui::pos2((x + cx * w) / ppp, (y + cy * h) / ppp);
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("cursor")));
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("cursor")));
             let tip = [p, p + egui::vec2(0.0, 18.0), p + egui::vec2(5.0, 14.0), p + egui::vec2(12.0, 13.0)];
             painter.add(egui::Shape::convex_polygon(tip.to_vec(), egui::Color32::WHITE, egui::Stroke::new(1.5, egui::Color32::BLACK)));
         }
         if let State::Connected { mouse, keyboard, .. } = &state {
-            if !*mouse || !*keyboard {
+            if !self.menu && (!*mouse || !*keyboard) {
                 let what = match (*mouse, *keyboard) {
                     (false, false) => tl("Mouse and keyboard are turned off for you on that PC. Ask its owner to allow them in Friends."),
                     (false, true) => tl("Mouse is turned off for you on that PC. Ask its owner to allow it in Friends."),
@@ -764,96 +790,156 @@ or have permission to use."), 11.5, t::MUTED());
             });
         }
         let mut act: Option<&str> = None;
-        egui::Area::new(egui::Id::new("menu")).anchor(egui::Align2::CENTER_TOP, [0.0, 30.0]).show(ctx, |ui| {
-            if !self.menu {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(52.0, 36.0), egui::Sense::click());
-                let p = ui.painter();
-                p.rect(rect, 12.0, egui::Color32::from_rgba_unmultiplied(11, 16, 32, 210), egui::Stroke::new(1.0, t::ACCENT_LINE()), egui::StrokeKind::Inside);
-                t::icon(p, egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0)), Icon::Menu, t::ACCENT_SOFT());
-                if resp.clicked() {
-                    act = Some("menu");
-                }
-                return;
-            }
-            egui::Frame::NONE.fill(egui::Color32::from_rgba_unmultiplied(15, 22, 41, 246)).stroke(egui::Stroke::new(1.0, t::LINE2())).corner_radius(16.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
-                ui.set_width(320.0);
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(crate::rtl::show(&self.peer)).font(egui::FontId::new(14.5, t::bold())));
-                    ui.label(RichText::new(format!("· {:.0} ms", stats.rtt_ms)).color(t::MUTED()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if t::icon_button(ui, Icon::Close, &tr("Close"), false).clicked() {
+        let screen = ctx.content_rect();
+        let wide = screen.width() > screen.height();
+        let (monitors, current) = match &state {
+            State::Connected { monitors, current, .. } => (monitors.len(), *current),
+            _ => (0, 0),
+        };
+        if !self.menu {
+            // Quick buttons, in the black bar next to the picture: right side when the phone is
+            // sideways, top when it's upright.
+            let (align, off) = if wide { (egui::Align2::RIGHT_CENTER, [-14.0, 0.0]) } else { (egui::Align2::CENTER_TOP, [0.0, 40.0]) };
+            egui::Area::new(egui::Id::new("quick")).anchor(align, off).show(ctx, |ui| {
+                egui::Frame::NONE.fill(egui::Color32::from_rgba_unmultiplied(11, 16, 32, 200)).stroke(egui::Stroke::new(1.0, t::ACCENT_LINE())).corner_radius(16.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                    let dir = if wide { egui::Layout::top_down(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+                    // Exact size: otherwise it keeps its old height after the phone is turned.
+                    let len = (1 + !self.pad_mode as usize + (monitors > 1) as usize) as f32;
+                    let size = if wide { egui::vec2(48.0, 46.0 * len) } else { egui::vec2(48.0 * len, 46.0) };
+                    ui.allocate_ui_with_layout(size, dir, |ui| {
+                        let mut quick = |icon: Icon, on: bool, label: &str| {
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(48.0, 46.0), egui::Sense::click());
+                            let color = if on { t::MINT() } else { t::ACCENT_SOFT() };
+                            let r = egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0));
+                            t::icon(ui.painter(), r, icon, color);
+                            if !label.is_empty() {
+                                ui.painter().text(r.min + egui::vec2(12.0, 10.0), egui::Align2::CENTER_CENTER, label, egui::FontId::new(10.0, t::bold()), color);
+                            }
+                            resp.clicked()
+                        };
+                        if quick(Icon::Menu, false, "") {
                             act = Some("menu");
                         }
-                    });
-                });
-                let w = (320.0 - 6.0) / 2.0;
-                let mic = c.mic_on();
-                ui.horizontal(|ui| {
-                    if t::tile(ui, Icon::Keyboard, &if self.keyboard { tr("Hide keyboard") } else { tr("Keyboard") }, self.keyboard.then_some(t::ACCENT_SOFT()), w).clicked() {
-                        act = Some("kb");
-                    }
-                    if t::tile(ui, Icon::Mic, &if mic { tr("Mic on") } else { tr("Mic off") }, mic.then_some(t::MINT()), w).clicked() {
-                        act = Some("mic");
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if t::tile(ui, Icon::Hide, &if self.muted { tr("Sound off") } else { tr("Sound on") }, (!self.muted).then_some(t::ACCENT_SOFT()), w).clicked() {
-                        act = Some("sound");
-                    }
-                    if t::tile(ui, Icon::Close, &tr("Disconnect"), Some(t::DANGER()), w).clicked() {
-                        act = Some("bye");
-                    }
-                });
-                // Picture quality presets.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (i, (name, ..)) in PHONE_PRESETS.iter().enumerate() {
-                        if ui.add_sized([(320.0 - 12.0) / 4.0, 30.0], egui::Button::selectable(self.preset == i, RichText::new(tr(name)).size(12.0))).clicked() && self.preset != i {
-                            self.preset = i;
-                            let (_, h, mbps, sharp) = PHONE_PRESETS[i];
-                            c.set_quality(h, mbps);
-                            c.set_sharp(sharp);
+                        if !self.pad_mode && quick(Icon::Keyboard, self.keyboard, "") {
+                            act = Some("kb");
                         }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if t::tile(ui, Icon::Gamepad, &if self.pad_mode { tr("Trackpad") } else { tr("Controller") }, self.pad_mode.then_some(t::MINT()), 320.0).clicked() {
-                        act = Some("pad");
-                    }
-                });
-                let (talking, mic_err) = c.voice_status();
-                if !talking.is_empty() {
-                    ui.label(RichText::new(trf("Talking: {}", &[&talking.join(", ")])).color(t::MINT_SOFT()));
-                }
-                if let Some(e) = mic_err {
-                    ui.colored_label(t::DANGER(), e);
-                }
-                if let Some(m) = &self.message {
-                    ui.label(m);
-                }
-                let kw = (320.0 - 3.0 * 6.0) / 4.0;
-                for row in [["Esc", "Tab", "Enter", "Back"], ["Win", "Alt+Tab", "Copy", "Paste"], ["Left", "Up", "Down", "Right"]] {
-                    ui.horizontal(|ui| {
-                        for k in row {
-                            if ui.add(egui::Button::new(RichText::new(k).font(egui::FontId::new(13.0, t::bold()))).min_size(egui::vec2(kw, 40.0))).clicked() {
-                                act = Some(k);
-                            }
+                        // One tap = the PC's next monitor.
+                        let n = if current == crate::proto::ALL_SCREENS { String::new() } else { (current as usize + 1).to_string() };
+                        if monitors > 1 && quick(Icon::Monitor, false, &n) {
+                            c.select_monitor(((current as usize + 1) % monitors) as u8);
                         }
                     });
-                }
-                if ui.add(egui::Button::new(RichText::new("Ctrl+Alt+Del").font(egui::FontId::new(13.0, t::bold()))).min_size(egui::vec2(320.0, 40.0))).clicked() {
-                    act = Some("Ctrl+Alt+Del");
-                }
-                egui::Frame::NONE.fill(t::BG()).corner_radius(9.0).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(format!("{:.0} fps · {:.0} ms · {:.1} Mbps", stats.fps, stats.rtt_ms, stats.mbps)).monospace().size(11.0).color(t::MUTED()));
                 });
             });
-        });
+        } else {
+            // The full menu: a panel on the right when sideways, a bottom sheet when upright.
+            const GAP: f32 = 6.0;
+            let w = (screen.width() - 48.0).min(340.0);
+            let (align, off) = if wide { (egui::Align2::RIGHT_CENTER, [-10.0, 0.0]) } else { (egui::Align2::CENTER_BOTTOM, [0.0, -24.0]) };
+            let col = |n: f32| ((w - (n - 1.0) * GAP) / n).floor();
+            let max_h = screen.height() - if wide { 110.0 } else { 160.0 };
+            egui::Area::new(egui::Id::new("menu")).anchor(align, off).show(ctx, |ui| {
+                egui::Frame::NONE.fill(egui::Color32::from_rgba_unmultiplied(15, 22, 41, 246)).stroke(egui::Stroke::new(1.0, t::LINE2())).corner_radius(18.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(w);
+                    ui.spacing_mut().item_spacing = egui::vec2(GAP, 8.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(crate::rtl::show(&self.peer)).font(egui::FontId::new(15.0, t::bold())));
+                            ui.label(RichText::new(format!("{:.0} fps · {:.0} ms · {:.1} Mbps", stats.fps, stats.rtt_ms, stats.mbps)).size(11.5).color(t::MUTED()));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(44.0, 40.0), egui::Sense::click());
+                            t::icon(ui.painter(), egui::Rect::from_center_size(r.center(), egui::vec2(20.0, 20.0)), Icon::Close, t::SOFT());
+                            if resp.clicked() {
+                                act = Some("menu");
+                            }
+                        });
+                    });
+                    // Scrolls when the phone is sideways and the menu is taller than the screen.
+                    egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                        ui.set_width(w);
+                        if let Some(m) = &self.message {
+                            t::para(ui, m, 13.0, egui::Color32::from_rgb(0xFF, 0xC9, 0x8A));
+                        }
+                        if monitors > 1 {
+                            t::section(ui, &tr("Monitor"));
+                            let n = if monitors > 4 { 4.0 } else { monitors as f32 + 1.0 };
+                            ui.horizontal_wrapped(|ui| {
+                                for i in (0..monitors as u8).chain([crate::proto::ALL_SCREENS]) {
+                                    let name = if i == crate::proto::ALL_SCREENS { tr("All") } else { (i + 1).to_string() };
+                                    if choice(ui, current == i, &name, col(n)) {
+                                        c.select_monitor(i);
+                                    }
+                                }
+                            });
+                        }
+                        let mic = c.mic_on();
+                        ui.horizontal(|ui| {
+                            if t::tile(ui, Icon::Keyboard, &tr("Keyboard"), None, col(4.0)).clicked() {
+                                act = Some("kb");
+                            }
+                            if t::tile(ui, Icon::Mic, &if mic { tr("Mic on") } else { tr("Mic off") }, mic.then_some(t::MINT()), col(4.0)).clicked() {
+                                act = Some("mic");
+                            }
+                            if t::tile(ui, Icon::Sound, &if self.muted { tr("Sound off") } else { tr("Sound on") }, (!self.muted).then_some(t::ACCENT_SOFT()), col(4.0)).clicked() {
+                                act = Some("sound");
+                            }
+                            if t::tile(ui, Icon::Gamepad, &if self.pad_mode { tr("Trackpad") } else { tr("Controller") }, self.pad_mode.then_some(t::MINT()), col(4.0)).clicked() {
+                                act = Some("pad");
+                            }
+                        });
+                        let (talking, mic_err) = c.voice_status();
+                        if !talking.is_empty() {
+                            ui.label(RichText::new(trf("Talking: {}", &[&talking.join(", ")])).color(t::MINT_SOFT()));
+                        }
+                        if let Some(e) = mic_err {
+                            t::para(ui, &e, 13.0, t::DANGER());
+                        }
+                        t::section(ui, &tr("Picture"));
+                        ui.horizontal(|ui| {
+                            for (i, &(name, h, mbps, sharp)) in PHONE_PRESETS.iter().enumerate() {
+                                if choice(ui, self.preset == i, &tr(name), col(4.0)) && self.preset != i {
+                                    self.preset = i;
+                                    c.set_quality(h, mbps);
+                                    c.set_sharp(sharp);
+                                }
+                            }
+                        });
+                        t::section(ui, &tr("PC keys"));
+                        for row in [["Esc", "Tab", "Enter", "Back"], ["Win", "Alt+Tab", "Copy", "Paste"], ["Left", "Up", "Down", "Right"]] {
+                            ui.horizontal(|ui| {
+                                for k in row {
+                                    if choice(ui, false, k, col(4.0)) {
+                                        act = Some(k);
+                                    }
+                                }
+                            });
+                        }
+                        if choice(ui, false, "Ctrl+Alt+Del", w) {
+                            act = Some("Ctrl+Alt+Del");
+                        }
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 46.0), egui::Sense::click());
+                        ui.painter().rect_filled(r, 10.0, t::DANGER_BG());
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, tr("Disconnect"), egui::FontId::new(14.0, t::bold()), t::DANGER());
+                        if resp.clicked() {
+                            act = Some("bye");
+                        }
+                    });
+                });
+            });
+        }
         match act {
-            Some("menu") => self.menu = !self.menu,
-            Some("kb") => self.set_keyboard(!self.keyboard),
+            // The phone keyboard would cover the menu: one or the other.
+            Some("menu") => {
+                self.menu = !self.menu;
+                self.set_keyboard(false);
+            }
+            Some("kb") => {
+                self.menu = false;
+                self.set_keyboard(!self.keyboard);
+            }
             Some("pad") => {
                 self.pad_mode = !self.pad_mode;
                 self.menu = false;
@@ -897,6 +983,16 @@ or have permission to use."), 11.5, t::MUTED());
             _ => {}
         }
     }
+}
+
+/// Finger-sized button `w` wide, filled when it's the chosen one.
+fn choice(ui: &mut egui::Ui, on: bool, text: &str, w: f32) -> bool {
+    use crate::theme as t;
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 42.0), egui::Sense::click());
+    let (fill, line, fg) = if on || resp.is_pointer_button_down_on() { (t::ACCENT(), t::ACCENT(), egui::Color32::WHITE) } else { (t::FIELD(), t::LINE2(), t::TEXT()) };
+    ui.painter().rect(r, 10.0, fill, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::new(12.5, t::bold()), fg);
+    resp.clicked()
 }
 
 /// Character -> (US scan code, needs shift).
