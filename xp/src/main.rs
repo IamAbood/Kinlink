@@ -15,6 +15,7 @@ mod proto;
 mod signal;
 #[path = "../../native/src/stun.rs"]
 mod stun;
+mod clock;
 /// No hardware encoders on XP: codec.rs gets the software one under that name.
 mod mf {
     pub use crate::codec::SoftEncoder as HwEncoder;
@@ -71,6 +72,11 @@ fn main() {
     let me = Identity::load().unwrap_or_else(pick_name);
     println!("\nThis PC's ID:  {}\nAdd it as a friend in Kinlink on your other PC.\nClose this window to stop.\n", me.id());
 
+    // Testing: pretend this PC's clock is off by this many seconds.
+    if let Some(s) = std::env::var("KINLINK_XP_CLOCK").ok().and_then(|s| s.parse::<i64>().ok()) {
+        shims::CLOCK_SHIFT.store(s * 10_000_000, SeqCst);
+    }
+    clock::start();
     report::note("going online");
     let sig = Signal::start(me, settings::data_dir().map(|d| d.join("friends.json")), || {});
     report::note("online part started");

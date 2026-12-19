@@ -878,8 +878,13 @@ impl Signal {
         let Ok(w) = bincode::deserialize::<Wire>(&pt) else { return };
         {
             let mut st = self.0.st.lock().unwrap();
-            if now_s().abs_diff(w.ts) > 300 || st.seen.contains_key(&w.nonce) {
-                return; // stale or duplicate (we listen on two brokers)
+            if st.seen.contains_key(&w.nonce) {
+                return; // duplicate (we listen on two brokers)
+            }
+            let off = now_s().abs_diff(w.ts);
+            if off > 300 {
+                crate::plog!("signal: ignored a message {} min off this PC's clock (old message, or a wrong clock or time zone)", off / 60);
+                return;
             }
             st.seen.insert(w.nonce, Instant::now());
         }

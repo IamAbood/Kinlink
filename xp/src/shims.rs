@@ -7,7 +7,10 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering::SeqCst};
+
+/// Added to the PC's clock, in 0.1 microseconds (see clock.rs).
+pub static CLOCK_SHIFT: AtomicI64 = AtomicI64::new(0);
 
 type Ptr = *mut c_void;
 
@@ -276,7 +279,11 @@ unsafe extern "system" fn init_cs(cs: Ptr, spin: u32, _flags: u32) -> i32 {
 // ---------------------------------------------------------------- time, files, sockets
 
 unsafe extern "system" fn precise_time(t: Ptr) {
-    unsafe { GetSystemTimeAsFileTime(t) }
+    unsafe {
+        GetSystemTimeAsFileTime(t);
+        let t = t as *mut i64;
+        t.write_unaligned(t.read_unaligned() + CLOCK_SHIFT.load(SeqCst));
+    }
 }
 
 /// "Not supported": std falls back to a normal Sleep.
