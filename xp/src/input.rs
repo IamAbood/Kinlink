@@ -2,12 +2,25 @@
 //! Remembers what is held down, so leaving never leaves a key stuck.
 use crate::proto::Input;
 use std::collections::HashSet;
+use std::ffi::c_void;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
 #[derive(Default)]
 pub struct Hands {
     keys: HashSet<(u16, bool)>,
     buttons: HashSet<u8>,
+    /// Since the last report: events sent, events Windows refused, and its last error.
+    sent: u32,
+    refused: u32,
+    error: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> *mut c_void;
+    fn SetThreadDesktop(d: *mut c_void) -> i32;
+    fn CloseDesktop(d: *mut c_void) -> i32;
 }
 
 fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -43,8 +56,42 @@ impl Hands {
             return crate::plog!("INPUT {i:?} ({} events)", ins.len()); // testing: don't touch the real mouse
         }
         if !ins.is_empty() {
-            unsafe { SendInput(&ins, size_of::<INPUT>() as i32) };
+            self.press(&ins);
         }
+    }
+
+    /// Windows refuses input while another desktop is in front (screen saver, lock screen):
+    /// move over to that one and try again.
+    fn press(&mut self, ins: &[INPUT]) {
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        let go = || unsafe { SendInput(ins, size_of::<INPUT>() as i32) == ins.len() as u32 };
+        self.sent += 1;
+        if go() {
+            return;
+        }
+        self.error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+        unsafe {
+            let d = OpenInputDesktop(0, 0, MAXIMUM_ALLOWED);
+            if !d.is_null() {
+                let moved = SetThreadDesktop(d) != 0;
+                if moved && go() {
+                    return; // `d` stays open: this thread lives on it now
+                }
+                if !moved {
+                    CloseDesktop(d);
+                }
+            }
+        }
+        self.refused += 1;
+    }
+
+    /// What happened since the last call, for the log; and whether Windows is refusing input.
+    pub fn report(&mut self) -> (String, Option<u32>) {
+        let (n, bad, e) = (std::mem::take(&mut self.sent), std::mem::take(&mut self.refused), self.error);
+        let mut name = [0u16; 64];
+        let len = unsafe { GetClassNameW(GetForegroundWindow(), &mut name) }.max(0) as usize;
+        let line = format!("input: {n} sent, {bad} refused (error {e}), held keys {:x?} buttons {:?}, in front: {}", self.keys, self.buttons, String::from_utf16_lossy(&name[..len]));
+        (line, (bad > 0).then_some(e))
     }
 
     fn events(&mut self, i: Input) -> Vec<INPUT> {

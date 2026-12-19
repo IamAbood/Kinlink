@@ -184,7 +184,10 @@ fn accept(sig: &Signal, r: Request, control: bool, busy: &Arc<AtomicBool>, quit:
                 let cipher = eph.cipher(&r.eph, id, false);
                 sig.send(&r.from, Sig::ConnectOk { req: r.req, session: id, eph: eph.public, addrs });
                 println!("{name} is connecting. Type stop and press Enter to end it.");
-                println!("Session with {name} ended: {}", session::run(sock, cipher, r.addrs, control, &quit));
+                report::note(&format!("session started (control: {control})"));
+                let why = session::run(sock, cipher, r.addrs, control, &quit);
+                report::note(&format!("session ended: {why}"));
+                println!("Session with {name} ended: {why}");
             }
             Err(e) => {
                 println!("Network problem: {e:#}");

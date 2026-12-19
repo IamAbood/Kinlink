@@ -1,6 +1,6 @@
 [package]
 name = "kinlink-xp"
-version = "0.2.0"
+version = "0.2.1"
 license = "MIT"
 authors = ["Abdulkareem Alsaou"]
 edition = "2024"

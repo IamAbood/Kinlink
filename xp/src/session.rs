@@ -54,7 +54,7 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, contro
     let (start, mut seen) = (Instant::now(), Instant::now());
     let mut video: Option<thread::JoinHandle<()>> = None;
     let mut buf = vec![0u8; 65536];
-    let mut hands = Hands::default();
+    let (mut hands, mut reported) = (Hands::default(), Instant::now());
     let why = loop {
         if quit.load(SeqCst) {
             sh.send(&Msg::Bye);
@@ -69,6 +69,14 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, contro
             }
         } else if seen.elapsed() > Duration::from_secs(6) {
             break "connection lost";
+        }
+        if control && reported.elapsed() > Duration::from_secs(5) {
+            reported = Instant::now();
+            let (line, refused) = hands.report();
+            crate::report::note(&line);
+            if let Some(e) = refused {
+                sh.send(&Msg::Info(format!("Windows XP is refusing the mouse and keyboard (error {e})")));
+            }
         }
         let Ok((n, from)) = sh.sock.recv_from(&mut buf) else { continue };
         let pkt = &buf[..n];
@@ -94,7 +102,7 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, contro
                     let s = sh.clone();
                     video = Some(thread::spawn(move || {
                         if let Err(e) = stream(&s) {
-                            crate::plog!("video stopped: {e:#}");
+                            crate::report::note(&format!("video stopped: {e:#}"));
                             s.send(&Msg::Info(format!("The XP PC can't send its screen: {e}")));
                         }
                     }));
@@ -175,7 +183,8 @@ fn stream(sh: &Shared) -> Result<()> {
         }
         busy += t0.elapsed();
         if report.elapsed() > Duration::from_secs(10) {
-            crate::plog!("video: {frames} frames in 10 s, {:.0}% busy", busy.as_secs_f32() * 10.0);
+            // To the file only: printing waits while someone has a menu open on our window.
+            crate::report::note(&format!("video: {frames} frames in 10 s, {:.0}% busy", busy.as_secs_f32() * 10.0));
             (report, frames, busy) = (Instant::now(), 0, Duration::ZERO);
         }
         // Slow PC: rest half as long as each frame took, so its own programs still get to run.
