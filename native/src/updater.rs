@@ -8,9 +8,14 @@ use std::time::Duration;
 
 // The full list, not /latest: GitHub's "latest" skips pre-releases, and our versions are betas.
 const RELEASES: &str = "https://api.github.com/repos/IamAbood/Kinlink/releases?per_page=20";
+#[cfg(not(target_arch = "x86"))]
 pub const ASSET: &str = "Kinlink.exe";
-/// Releases made before the rename.
-const OLD_ASSET: &str = "ParsecClone.exe";
+/// 32-bit Windows gets its own exe and hash, so an update never swaps in the 64-bit one.
+#[cfg(target_arch = "x86")]
+pub const ASSET: &str = "Kinlink-x86.exe";
+const SHA_KEY: &str = if cfg!(target_arch = "x86") { "sha256-x86:" } else { "sha256:" };
+/// Releases made before the rename (64-bit only).
+const OLD_ASSET: &str = if cfg!(target_arch = "x86") { ASSET } else { "ParsecClone.exe" };
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -74,12 +79,12 @@ pub fn check() -> Result<Option<Release>> {
     let asset = j["assets"].as_array().and_then(|a| a.iter().find(|x| (x["name"] == ASSET || x["name"] == OLD_ASSET))).context("release has no Kinlink.exe")?;
     // The release script writes "sha256: <hex>" into the release notes.
     let notes = j["body"].as_str().unwrap_or_default();
-    let sha256 = notes
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("sha256:").map(|h| h.trim().to_lowercase()))
-        .filter(|h| h.len() == 64)
-        .context("release notes have no sha256")?;
+    let sha256 = find_hash(notes, SHA_KEY).context("release notes have no sha256")?;
     Ok(Some(Release { version, url: asset["browser_download_url"].as_str().context("no url")?.to_string(), size: asset["size"].as_u64().unwrap_or(0), sha256 }))
+}
+
+fn find_hash(notes: &str, key: &str) -> Option<String> {
+    notes.lines().find_map(|l| l.trim().strip_prefix(key).map(|h| h.trim().to_lowercase())).filter(|h| h.len() == 64)
 }
 
 fn exe() -> Result<PathBuf> {
@@ -177,6 +182,16 @@ pub fn after_update(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 32-bit and 64-bit copies each pick their own hash from the same notes.
+    #[test]
+    fn hash_per_arch() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let notes = format!("Kinlink v1\n\nsha256-x86: {b}\nsha256: {a}\n");
+        assert_eq!(find_hash(&notes, "sha256:"), Some(a));
+        assert_eq!(find_hash(&notes, "sha256-x86:"), Some(b));
+        assert_eq!(find_hash("sha256: short", "sha256:"), None);
+    }
 
     #[test]
     fn version_order() {

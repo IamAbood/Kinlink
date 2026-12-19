@@ -14,7 +14,8 @@ DefaultDirName={autopf}\Kinlink
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 UsedUserAreasWarning=no
-ArchitecturesAllowed=x64compatible
+; One setup for both: 64-bit Windows gets the 64-bit exe, 32-bit Windows the 32-bit one.
+ArchitecturesAllowed=x86compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir=..\dist
@@ -34,7 +35,8 @@ Name: helper; Description: "Control the lock screen and admin prompts (backgroun
 Name: desktopicon; Description: "Desktop shortcut"; Flags: unchecked
 
 [Files]
-Source: "..\native\target\release\pclone.exe"; DestDir: "{app}"; DestName: "Kinlink.exe"; Flags: ignoreversion
+Source: "..\native\target\release\pclone.exe"; DestDir: "{app}"; DestName: "Kinlink.exe"; Flags: ignoreversion; Check: Is64BitInstallMode
+Source: "..\native\target\i686-pc-windows-msvc\release\pclone.exe"; DestDir: "{app}"; DestName: "Kinlink.exe"; Flags: ignoreversion solidbreak; Check: not Is64BitInstallMode
 
 [Icons]
 ; The app makes its own Start menu entry on first run (needed for its notifications).

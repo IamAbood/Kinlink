@@ -7,7 +7,7 @@ No accounts, no logins, no server of our own.
 
 ## Use
 
-Run `ParsecClone-<version>.exe` (~19 MB) on both PCs.
+Run [`Kinlink-Setup.exe`](https://github.com/IamAbood/Kinlink/releases/latest/download/Kinlink-Setup.exe) on both PCs. It works on Windows 10 and 11, 64-bit and 32-bit, and installs the right version by itself.
 
 1. **First launch:** pick a username. You get an ID like `abood#4821`. The number comes from a secret key created on your PC, so nobody can pretend to be you.
 2. **Add a friend:** type their `name#1234` and click **Add friend**. They click **Accept**.

@@ -1,6 +1,6 @@
 [package]
 name = "pclone"
-version = "0.37.0-beta"
+version = "0.38.0-beta"
 license = "MIT"
 authors = ["Abdulkareem Alsaou"]
 edition = "2024"
@@ -24,8 +24,8 @@ openh264-sys2 = "0.9.10"
 png = "0.18.1"
 pollster = "1.0.3"
 rand = "0.10.4"
-rumqttc = "0.25.1"
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
@@ -48,6 +48,8 @@ winresource = "0.1.34"
 # Vendored with DualShock 4 rumble notifications added (see vendor/vigem-client/src/ds4.rs).
 [patch.crates-io]
 vigem-client = { path = "vendor/vigem-client" }
+# Certificates through ring instead of aws-lc, which needs NASM to build for 32-bit.
+dimpl = { path = "vendor/dimpl" }
 
 [dev-dependencies]
 rqrr = { version = "0.11", default-features = false }

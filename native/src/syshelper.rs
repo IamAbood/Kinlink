@@ -187,7 +187,7 @@ pub fn run_elevated_wait(arg: &str) -> Option<u32> {
     };
     unsafe {
         ShellExecuteExW(&mut info).ok()?;
-        if info.hProcess.is_invalid() {
+        if { info.hProcess }.is_invalid() {
             return None;
         }
         WaitForSingleObject(info.hProcess, INFINITE);
