@@ -55,5 +55,12 @@ for dll, fn in imports(sys.argv[1]):
     if have[dll] is None or fn not in have[dll] or fn in NOT_ON_XP:
         missing += 1
         print('MISSING' if have[dll] is not None else 'UNKNOWN DLL', dll, fn)
+# Seen on a real XP PC: builds whose image passed 0x600000 crashed at start (0xc0000005), smaller ones didn't.
+d = open(sys.argv[1], 'rb').read()
+o = struct.unpack_from('<I', d, 60)[0] + 24
+end = struct.unpack_from('<I', d, o + 28)[0] + struct.unpack_from('<I', d, o + 56)[0]
+if end > 0x600000:
+    missing += 1
+    print('TOO BIG: ends at %#x, must stay below 0x600000' % end)
 print(missing, 'missing; DLLs used:', ', '.join(have))
 sys.exit(missing > 0)
