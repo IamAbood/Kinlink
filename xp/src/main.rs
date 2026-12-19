@@ -1,0 +1,165 @@
+//! Kinlink for Windows XP, test version: friends can connect and see this PC's screen.
+//! A plain console window; the friends, encryption and video code is the real app's.
+#![allow(dead_code)]
+#[path = "../../native/src/applog.rs"]
+mod applog;
+#[path = "../../native/src/codec.rs"]
+mod codec;
+#[path = "../../native/src/crypto.rs"]
+mod crypto;
+#[path = "../../native/src/net.rs"]
+mod net;
+#[path = "../../native/src/proto.rs"]
+mod proto;
+#[path = "../../native/src/signal.rs"]
+mod signal;
+#[path = "../../native/src/stun.rs"]
+mod stun;
+/// No hardware encoders on XP: codec.rs gets the software one under that name.
+mod mf {
+    pub use crate::codec::SoftEncoder as HwEncoder;
+}
+mod screen;
+mod session;
+mod settings;
+mod shims;
+
+use crypto::{Ephemeral, Identity, Pub};
+use signal::{Event, Sig, Signal};
+use std::io::{BufRead, Write};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
+
+struct Request {
+    from: Pub,
+    req: u64,
+    eph: Pub,
+    addrs: Vec<SocketAddr>,
+}
+
+fn pick_name() -> Identity {
+    loop {
+        print!("\nPick a username (2-20 letters or numbers): ");
+        let _ = std::io::stdout().flush();
+        let mut name = String::new();
+        if std::io::stdin().lock().read_line(&mut name).unwrap_or(0) == 0 {
+            std::process::exit(1);
+        }
+        if crypto::valid_new_name(name.trim()) {
+            let id = Identity::new(name.trim());
+            if !id.save() {
+                println!("(Couldn't save it: you'll be asked again next time.)");
+            }
+            return id;
+        }
+    }
+}
+
+fn main() {
+    applog::init();
+    println!("Kinlink for Windows XP - test {}", env!("CARGO_PKG_VERSION"));
+    let me = Identity::load().unwrap_or_else(pick_name);
+    println!("\nThis PC's ID:  {}\nAdd it as a friend in Kinlink on your other PC.\nClose this window to stop.\n", me.id());
+
+    let sig = Signal::start(me, settings::data_dir().map(|d| d.join("friends.json")), || {});
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let _ = tx.send(l.trim().to_lowercase());
+        }
+    });
+
+    let busy = Arc::new(AtomicBool::new(false));
+    let quit = Arc::new(AtomicBool::new(false));
+    let mut asking: Option<Request> = None;
+    let mut friend_asked: Option<Pub> = None;
+    loop {
+        for e in sig.take_events() {
+            match e {
+                Event::IncomingConnect { from, req, eph, addrs } => {
+                    let Some(f) = sig.friend(&from) else { continue };
+                    let r = Request { from, req, eph, addrs };
+                    if busy.load(SeqCst) {
+                        sig.send(&from, Sig::ConnectNo { req, reason: "already has someone watching".into() });
+                    } else if f.auto_connect {
+                        accept(&sig, r, &busy, &quit);
+                    } else {
+                        println!("\n{} wants to see this screen.\n  y = yes,  a = always allow them,  n = no   (then press Enter)", f.display());
+                        asking = Some(r);
+                    }
+                }
+                Event::Cancelled { req, .. } if asking.as_ref().is_some_and(|r| r.req == req) => {
+                    println!("They stopped waiting.");
+                    asking = None;
+                }
+                Event::GuestConnect { from, name, req, .. } => sig.send_to(&name, &from, Sig::ConnectNo { req, reason: "can't use invite links (Windows XP)".into() }),
+                Event::Toast(m) => println!("{m}"),
+                _ => {}
+            }
+        }
+        if asking.is_none() && friend_asked.is_none() {
+            if let Some((name, public)) = sig.incoming().into_iter().next() {
+                println!("\n{name} wants to be friends.\nSafety code: {}  (must be the same on their screen)\n  y = accept,  n = decline   (then press Enter)", sig.safety_code(&public));
+                friend_asked = Some(public);
+            }
+        }
+        let Ok(l) = lines.recv_timeout(Duration::from_millis(100)) else {
+            std::thread::sleep(Duration::from_millis(20)); // input closed: don't spin
+            continue;
+        };
+        let yes = matches!(l.as_str(), "y" | "yes" | "a");
+        if let Some(r) = asking.take() {
+            if l == "a" {
+                if let Some(mut f) = sig.friend(&r.from) {
+                    f.auto_connect = true;
+                    sig.update(f);
+                }
+            }
+            if yes {
+                accept(&sig, r, &busy, &quit);
+            } else {
+                sig.send(&r.from, Sig::ConnectNo { req: r.req, reason: "declined".into() });
+            }
+        } else if let Some(p) = friend_asked.take() {
+            if yes {
+                sig.accept(p);
+                println!("Friend added. They can connect now.");
+            } else {
+                sig.decline(p);
+            }
+        } else if l == "stop" {
+            quit.store(true, SeqCst);
+        }
+    }
+}
+
+fn accept(sig: &Signal, r: Request, busy: &Arc<AtomicBool>, quit: &Arc<AtomicBool>) {
+    let Some(name) = sig.friend(&r.from).map(|f| f.display()) else { return };
+    busy.store(true, SeqCst);
+    quit.store(false, SeqCst);
+    let (sig, busy, quit) = (sig.clone(), busy.clone(), quit.clone());
+    std::thread::spawn(move || {
+        match session::open() {
+            Ok((sock, addrs)) => {
+                let (id, eph) = (rand::random::<u64>(), Ephemeral::new());
+                let cipher = eph.cipher(&r.eph, id, false);
+                sig.send(&r.from, Sig::ConnectOk { req: r.req, session: id, eph: eph.public, addrs });
+                println!("{name} is connecting. Type stop and press Enter to end it.");
+                println!("Session with {name} ended: {}", session::run(sock, cipher, r.addrs, &quit));
+            }
+            Err(e) => {
+                println!("Network problem: {e:#}");
+                sig.send(&r.from, Sig::ConnectNo { req: r.req, reason: "has a network problem".into() });
+            }
+        }
+        busy.store(false, SeqCst);
+    });
+}
+
+/// The shared protocol test needs this from the main app.
+#[cfg(test)]
+mod files {
+    pub const CHUNK: usize = 1100;
+}

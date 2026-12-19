@@ -1,0 +1,27 @@
+[package]
+name = "kinlink-xp"
+version = "0.1.0"
+license = "MIT"
+authors = ["Abdulkareem Alsaou"]
+edition = "2024"
+
+# Kinlink for Windows XP (test). Shares the real app's friends, crypto and codec code through
+# #[path] modules; src/shims.rs fills in the Windows functions XP doesn't have.
+[dependencies]
+anyhow = "1"
+bincode = "1"
+chacha20poly1305 = "0.11"
+openh264 = "0.9.10"
+openh264-sys2 = "0.9.10"
+rand = "0.10"
+rumqttc = { path = "rumqttc" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+webpki-roots = "1"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_SystemInformation"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+
+[profile.release]
+panic = "abort"
