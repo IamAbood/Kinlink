@@ -9,6 +9,8 @@ No accounts, no logins, no server of our own.
 
 Run [`Kinlink-Setup.exe`](https://github.com/IamAbood/Kinlink/releases/latest/download/Kinlink-Setup.exe) on both PCs. It works on Windows 10 and 11, 64-bit and 32-bit, and installs the right version by itself.
 
+**Windows XP:** copy [`Kinlink-XP.exe`](https://github.com/IamAbood/Kinlink/releases/latest/download/Kinlink-XP.exe) to the old PC and open it. Friends can then see and control that PC (it cannot connect to others). It updates itself.
+
 1. **First launch:** pick a username. You get an ID like `abood#4821`. The number comes from a secret key created on your PC, so nobody can pretend to be you.
 2. **Add a friend:** type their `name#1234` and click **Add friend**. They click **Accept**.
 3. **Connect:** when a friend is online (green dot), click **Connect**. They get a popup to **Accept / Decline**.

@@ -1,10 +1,10 @@
 //! One friend watching this PC: answers their Kinlink app and streams the screen to it.
 //! Their mouse and keyboard only work if this PC's owner allowed control.
-use crate::codec::{SoftEncoder, VideoEncoder};
 use crate::crypto::{self, Cipher, PKT_PUNCH};
 use crate::input::Hands;
 use crate::proto::{CHUNK, Input, Msg, VERSION, decode, encode};
 use crate::screen::{Cursor, Screen};
+use crate::video::{Video, changed};
 use crate::{net, stun};
 use anyhow::Result;
 use std::net::{SocketAddr, UdpSocket};
@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FPS: u32 = 30;
+const FPS: u32 = 20;
+/// Looks per second while nothing moves.
+const IDLE_FPS: u32 = 8;
 /// Old CPUs and old networks: never more than this, whatever the guest asks for.
 const MAX_MBPS: u32 = 6;
 
@@ -26,6 +28,8 @@ struct Shared {
     max_h: AtomicU32,
     mbps: AtomicU32,
     control: bool,
+    /// Something is about to happen on screen (they clicked or typed): look now.
+    poke: AtomicBool,
 }
 
 impl Shared {
@@ -49,7 +53,7 @@ pub fn open() -> Result<(UdpSocket, Vec<SocketAddr>)> {
 pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, control: bool, quit: &AtomicBool) -> String {
     let sid = cipher.session;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
-    let sh = Arc::new(Shared { sock, cipher, guest: Mutex::new(None), keyframe: AtomicBool::new(true), stop: AtomicBool::new(false), max_h: AtomicU32::new(0), mbps: AtomicU32::new(4), control });
+    let sh = Arc::new(Shared { sock, cipher, guest: Mutex::new(None), keyframe: AtomicBool::new(true), stop: AtomicBool::new(false), max_h: AtomicU32::new(0), mbps: AtomicU32::new(4), control, poke: AtomicBool::new(false) });
     let punch = crypto::punch_packet(sid);
     let (start, mut seen) = (Instant::now(), Instant::now());
     let mut video: Option<thread::JoinHandle<()>> = None;
@@ -70,10 +74,13 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, contro
         } else if seen.elapsed() > Duration::from_secs(6) {
             break "connection lost";
         }
-        if control && reported.elapsed() > Duration::from_secs(5) {
+        if reported.elapsed() > Duration::from_secs(5) {
             reported = Instant::now();
-            let (line, refused) = hands.report();
-            crate::report::note(&line);
+            keep_awake();
+            let (n, line, refused) = hands.report();
+            if n > 0 {
+                crate::plog!("{line}");
+            }
             if let Some(e) = refused {
                 sh.send(&Msg::Info(format!("The XP PC is blocking the mouse and keyboard (error {e}): allow Kinlink in its antivirus")));
             }
@@ -102,7 +109,7 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, contro
                     let s = sh.clone();
                     video = Some(thread::spawn(move || {
                         if let Err(e) = stream(&s) {
-                            crate::report::note(&format!("video stopped: {e:#}"));
+                            crate::plog!("video stopped: {e:#}");
                             s.send(&Msg::Info(format!("The XP PC can't send its screen: {e}")));
                         }
                     }));
@@ -111,6 +118,7 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, contro
             Msg::Ping { t, .. } => sh.send(&Msg::Pong { t }),
             Msg::Input(i) if control => {
                 hands.apply(i);
+                sh.poke.store(true, SeqCst);
                 if i == Input::CtrlAltDel {
                     sh.send(&Msg::Info("Windows XP doesn't let apps press Ctrl+Alt+Del: opened the Task Manager instead".into()));
                 }
@@ -131,21 +139,42 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, contro
     why.to_string()
 }
 
+/// No sleep and no screen saver while someone is connected.
+fn keep_awake() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(f: u32) -> u32;
+    }
+    unsafe { SetThreadExecutionState(1 | 2) }; // system and display are in use
+}
+
+/// This thread gives way to the PC's own programs.
+fn be_nice() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(t: *mut std::ffi::c_void, p: i32) -> i32;
+    }
+    unsafe { SetThreadPriority(GetCurrentThread(), -1) };
+}
+
 fn stream(sh: &Shared) -> Result<()> {
-    let gap = Duration::from_millis(1000 / FPS as u64);
+    be_nice();
     let (mut now, mut last) = (Vec::new(), Vec::new());
-    let mut cur: Option<(Screen, SoftEncoder)> = None;
+    let mut cur: Option<(Screen, Video)> = None;
     let (mut frame, mut mbps, mut still) = (0u32, 0, 0);
     let mut cursor = Cursor::default();
+    let mut lively = Instant::now();
     let (mut report, mut frames, mut busy, mut looking, mut encoding) = (Instant::now(), 0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
     while !sh.stop.load(SeqCst) {
         let t0 = Instant::now();
         let (max_h, want) = (sh.max_h.load(SeqCst), sh.mbps.load(SeqCst));
         if cur.as_ref().is_none_or(|(s, _)| s.stale(max_h)) {
             let s = Screen::new(max_h)?;
-            let e = SoftEncoder::new(s.size.0 as usize, s.size.1 as usize, FPS, want * 1_000_000)?;
+            let e = Video::new(s.size.0 as usize, s.size.1 as usize, FPS, want * 1_000_000)?;
             crate::plog!("video: screen {}x{}, sending {}x{}", s.screen.0, s.screen.1, s.size.0, s.size.1);
             (cur, mbps) = (Some((s, e)), want);
+            last.clear(); // the new encoder starts with an empty picture
             sh.keyframe.store(true, SeqCst);
         }
         let (screen, enc) = cur.as_mut().unwrap();
@@ -164,13 +193,22 @@ fn stream(sh: &Shared) -> Result<()> {
         let got = screen.grab(&mut now, !sh.control);
         looking += t1.elapsed();
         if got {
-            still = if now == last { still + 1 } else { 0 };
+            let t1 = Instant::now();
+            match changed(&last, &now, screen.size.0 as usize * 4) {
+                Some(rows) => {
+                    still = 0;
+                    enc.update(&now, rows);
+                    std::mem::swap(&mut now, &mut last);
+                }
+                None => still += 1,
+            }
+            encoding += t1.elapsed();
             let key = sh.keyframe.swap(false, SeqCst);
             // A still screen: a few more frames to sharpen it, then nothing until it changes.
             if key || still < 8 {
                 let t = net::now_us();
                 let t1 = Instant::now();
-                let (data, key) = enc.encode(&now, key)?;
+                let (data, key) = enc.encode(key)?;
                 encoding += t1.elapsed();
                 if !data.is_empty() {
                     frame = frame.wrapping_add(1);
@@ -183,17 +221,23 @@ fn stream(sh: &Shared) -> Result<()> {
                     }
                     frames += 1;
                 }
-                std::mem::swap(&mut now, &mut last);
             }
         }
         busy += t0.elapsed();
         if report.elapsed() > Duration::from_secs(10) {
-            // To the file only: printing waits while someone has a menu open on our window.
-            crate::report::note(&format!("video: {frames} frames in 10 s, {:.0}% busy, {}x{}, capture {} ms, encode {} ms", busy.as_secs_f32() * 10.0, screen.size.0, screen.size.1, looking.as_millis(), encoding.as_millis()));
+            crate::plog!("video: {frames} frames in 10 s, {:.0}% busy, {}x{}, capture {} ms, encode {} ms", busy.as_secs_f32() * 10.0, screen.size.0, screen.size.1, looking.as_millis(), encoding.as_millis());
             (report, frames, busy, looking, encoding) = (Instant::now(), 0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         }
         // Slow PC: rest half as long as each frame took, so its own programs still get to run.
-        thread::sleep(gap.saturating_sub(t0.elapsed()).max(t0.elapsed() / 2).max(Duration::from_millis(1)));
+        let took = t0.elapsed();
+        let gap = Duration::from_millis(1000 / if still < 8 || lively.elapsed() < Duration::from_millis(400) { FPS } else { IDLE_FPS } as u64);
+        thread::sleep(Duration::from_millis(1000 / FPS as u64).saturating_sub(took).max(took / 2).max(Duration::from_millis(1)));
+        while t0.elapsed() < gap && !sh.poke.load(SeqCst) && !sh.keyframe.load(SeqCst) && !sh.stop.load(SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if sh.poke.swap(false, SeqCst) {
+            lively = Instant::now(); // what they did may show a moment later: look often for a bit
+        }
     }
     Ok(())
 }

@@ -80,6 +80,7 @@ import! {
     "_imp__FlsSetValue@8", I19: fls_set(u32, Ptr) -> i32;
     "_imp__ReadConsoleW@20", I21: read_console(Ptr, Ptr, u32, *mut u32, Ptr) -> i32;
     "_imp__WideCharToMultiByte@32", I22: to_utf8(u32, u32, Ptr, i32, Ptr, i32, Ptr, Ptr) -> i32;
+    "_imp__CompareStringOrdinal@20", I23: compare_ordinal(*const u16, i32, *const u16, i32, i32) -> i32;
     "_imp__WSASocketW@24", I20: wsa_socket(i32, i32, i32, Ptr, u32, u32) -> usize;
 }
 
@@ -328,6 +329,19 @@ unsafe extern "system" fn read_console(h: Ptr, buf: Ptr, n: u32, got: *mut u32, 
         let f: unsafe extern "system" fn(Ptr, Ptr, u32, *mut u32, Ptr) -> i32 = std::mem::transmute(real(c"ReadConsoleW"));
         f(h, buf, n, got, null_mut())
     }
+}
+
+/// Used to sort the names of environment variables when starting a program.
+/// ponytail: ignores case for plain English letters only, which is what those names are.
+unsafe extern "system" fn compare_ordinal(a: *const u16, an: i32, b: *const u16, bn: i32, no_case: i32) -> i32 {
+    let text = |p: *const u16, n: i32| {
+        let n = if n < 0 { (0..).take_while(|i| unsafe { *p.add(*i) } != 0).count() } else { n as usize };
+        (0..n).map(move |i| match unsafe { *p.add(i) } {
+            c @ 97..=122 if no_case != 0 => c - 32,
+            c => c,
+        })
+    };
+    text(a, an).cmp(text(b, bn)) as i32 + 2
 }
 
 /// XP fails on WC_ERR_INVALID_CHARS (0x80), which std uses for everything typed in the console.

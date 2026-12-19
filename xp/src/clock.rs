@@ -34,23 +34,20 @@ fn fix() -> bool {
     let Some(real) = SERVERS.iter().find_map(|s| ask(s)) else { return false };
     let here = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let off = real - here;
-    crate::report::note(&format!("clock: off by {off} s"));
+    crate::plog!("clock: off by {off} s");
     if off.abs() > 30 {
         CLOCK_SHIFT.fetch_add(off * 10_000_000, SeqCst);
-        println!("This PC's clock or time zone is wrong by {} minutes. Kinlink uses the internet's time instead.\n", (off.abs() + 30) / 60);
     }
     true
 }
 
+/// In the background: friends' messages get through as soon as it's done.
 pub fn start() {
-    if !fix() {
-        crate::report::note("clock: no answer yet");
-        std::thread::spawn(|| {
-            while !fix() {
-                std::thread::sleep(Duration::from_secs(20));
-            }
-        });
-    }
+    std::thread::spawn(|| {
+        while !fix() {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+    });
 }
 
 #[cfg(test)]

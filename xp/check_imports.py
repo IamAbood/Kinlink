@@ -1,5 +1,7 @@
 """Lists functions the exe needs that Windows XP doesn't have.
-Usage: python check_imports.py <exe> <folder with ReactOS *.spec files>
+Usage: python check_imports.py <exe> [folder with ReactOS *.spec files]
+Without the folder (CI): only functions listed in xp_functions.txt are allowed. With it, the lists
+decide, and xp_functions.txt is written again when everything is fine.
 (ReactOS's lists are Windows Server 2003 level: -version=0x600+ means Vista or newer.)"""
 import os, re, struct, sys
 
@@ -43,12 +45,24 @@ def xp_has(spec):
                 ok.add('#' + m[1])
     return ok
 
+KNOWN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'xp_functions.txt')
+# No list at hand for these two, but they're as old as Windows 95.
+OLD = {('shell32.dll', f) for f in ('ShellExecuteW', 'Shell_NotifyIconW')} | {('oleaut32.dll', f) for f in ('SysStringLen', 'SysFreeString', 'GetErrorInfo')}
+
 # On the 2003 list, but Microsoft says 32-bit XP doesn't have them.
 NOT_ON_XP = {'FlsAlloc', 'FlsFree', 'FlsGetValue', 'FlsSetValue', 'SetThreadStackGuarantee'}
 
 missing = 0
 have = {}
-for dll, fn in imports(sys.argv[1]):
+used = sorted(set(imports(sys.argv[1])))
+known = set() if len(sys.argv) > 2 else {tuple(l.split()) for l in open(KNOWN)}
+for dll, fn in used:
+    if known or (dll, fn) in OLD:
+        have.setdefault(dll, None)
+        if known and (dll, fn) not in known:
+            missing += 1
+            print('NOT KNOWN TO BE ON XP', dll, fn)
+        continue
     spec = os.path.join(sys.argv[2], dll.replace('.dll', '') + '.spec')
     if dll not in have:
         have[dll] = xp_has(spec) if os.path.exists(spec) else None
@@ -63,4 +77,6 @@ if end > 0x600000:
     missing += 1
     print('TOO BIG: ends at %#x, must stay below 0x600000' % end)
 print(missing, 'missing; DLLs used:', ', '.join(have))
+if not missing and not known:
+    open(KNOWN, 'w', newline='\n').writelines(f'{d} {f}\n' for d, f in used)
 sys.exit(missing > 0)

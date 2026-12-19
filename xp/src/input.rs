@@ -86,12 +86,12 @@ impl Hands {
     }
 
     /// What happened since the last call, for the log; and whether Windows is refusing input.
-    pub fn report(&mut self) -> (String, Option<u32>) {
+    pub fn report(&mut self) -> (u32, String, Option<u32>) {
         let (n, bad, e) = (std::mem::take(&mut self.sent), std::mem::take(&mut self.refused), self.error);
         let mut name = [0u16; 64];
         let len = unsafe { GetClassNameW(GetForegroundWindow(), &mut name) }.max(0) as usize;
         let line = format!("input: {n} sent, {bad} refused (error {e}), held keys {:x?} buttons {:?}, in front: {}", self.keys, self.buttons, String::from_utf16_lossy(&name[..len]));
-        (line, (bad > 0).then_some(e))
+        (n, line, (bad > 0).then_some(e))
     }
 
     fn events(&mut self, i: Input) -> Vec<INPUT> {

@@ -99,3 +99,57 @@ jobs:
             out/Kinlink-Setup.exe
           body_path: notes.md
           make_latest: true # so releases/latest/download/Kinlink.exe always gets the newest
+
+  # Kinlink for Windows XP (xp/). It updates itself from Kinlink-XP.exe + Kinlink-XP.txt on the
+  # latest release, and only when the version in xp/Cargo.toml went up.
+  xp:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # A fixed version: a newer Rust may need Windows functions that XP doesn't have.
+      - name: Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --target i686-pc-windows-msvc && rustup default 1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: xp -> target
+
+      # yasm (from the Android tools on this machine) builds the fast video code; without it the
+      # video would silently be 3x slower. Run inside xp/ for its .cargo/config.toml.
+      - name: Build
+        shell: pwsh
+        working-directory: xp
+        run: |
+          $yasm = Get-ChildItem "$env:ANDROID_HOME\ndk\*\prebuilt\windows-x86_64\bin\yasm.exe" | Select-Object -Last 1
+          if (-not $yasm) { throw "no yasm on this machine" }
+          $env:YASM = $yasm.FullName
+          $env:NASM = "$PWD\nasm.cmd"
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+          python check_imports.py target/i686-pc-windows-msvc/release/kinlink-xp.exe
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force ../out | Out-Null
+          Copy-Item target/i686-pc-windows-msvc/release/kinlink-xp.exe ../out/Kinlink-XP.exe
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $hash = (Get-FileHash ../out/Kinlink-XP.exe -Algorithm SHA256).Hash.ToLower()
+          "$ver $hash" | Out-File -Encoding ascii ../out/Kinlink-XP.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kinlink-XP
+          path: out
+
+      # The other job makes the release.
+      - name: Add to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          foreach ($i in 1..120) {
+            gh release view $env:GITHUB_REF_NAME *> $null
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep 20
+          }
+          gh release upload $env:GITHUB_REF_NAME out/Kinlink-XP.exe out/Kinlink-XP.txt --clobber

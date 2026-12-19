@@ -1,7 +1,7 @@
-//! When something goes wrong on an old PC: say what, and keep the window open to read it.
-//! Everything also goes to Kinlink-XP-log.txt next to the exe.
+//! When something goes wrong on an old PC: say what, in a box that stays until
+//! it was read, and in the log.
+use crate::wide;
 use std::ffi::c_void;
-use std::io::Write;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -32,19 +32,12 @@ struct Record {
     info: [usize; 15],
 }
 
-pub fn note(msg: &str) {
-    let file = std::env::current_exe().ok().map(|p| p.with_file_name("Kinlink-XP-log.txt"));
-    if let Some(mut f) = file.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
-        let _ = writeln!(f, "{msg}");
-    }
-}
-
-/// Notes it, shows it in a box (which waits for OK), then quits.
+/// Shows it in a box (which waits for OK), notes it in the log, then quits.
 pub fn fatal(msg: &str) -> ! {
-    note(msg);
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let text = format!("{msg}\n\nPlease take a photo of this, or send Kinlink-XP-log.txt (next to the app).");
-    unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("Kinlink for Windows XP stopped").as_ptr(), 0x10) };
+    let log = crate::applog::path().map(|p| p.display().to_string()).unwrap_or_default();
+    let text = wide(&format!("{msg}\n\nPlease take a photo of this, or send this file:\n{log}"));
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), wide("Kinlink stopped").as_ptr(), 0x10) };
+    crate::plog!("{msg}");
     std::process::exit(1)
 }
 
@@ -54,7 +47,7 @@ pub fn init() {
     unsafe {
         SetUnhandledExceptionFilter(crashed);
         let v = GetVersion();
-        note(&format!("\n--- test {}, Windows {}.{} build {}, SSE2 {}", env!("CARGO_PKG_VERSION"), v & 255, v >> 8 & 255, v >> 16, IsProcessorFeaturePresent(10)));
+        crate::plog!("Kinlink XP {}, Windows {}.{} build {}, SSE2 {}", env!("CARGO_PKG_VERSION"), v & 255, v >> 8 & 255, v >> 16, IsProcessorFeaturePresent(10));
     }
 }
 
