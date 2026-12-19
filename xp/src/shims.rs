@@ -23,6 +23,8 @@ unsafe extern "system" {
     fn InitializeCriticalSectionAndSpinCount(cs: Ptr, spin: u32) -> i32;
     fn SetFilePointerEx(h: Ptr, to: i64, now: *mut i64, how: u32) -> i32;
     fn SetEndOfFile(h: Ptr) -> i32;
+    fn GetModuleHandleA(name: *const u8) -> Ptr;
+    fn GetProcAddress(m: Ptr, name: *const u8) -> Ptr;
     fn TlsAlloc() -> u32;
     fn TlsFree(i: u32) -> i32;
     fn TlsGetValue(i: u32) -> Ptr;
@@ -73,6 +75,7 @@ import! {
     "_imp__FlsFree@4", I17: fls_free(u32) -> i32;
     "_imp__FlsGetValue@4", I18: fls_get(u32) -> Ptr;
     "_imp__FlsSetValue@8", I19: fls_set(u32, Ptr) -> i32;
+    "_imp__ReadConsoleW@20", I21: read_console(Ptr, Ptr, u32, *mut u32, Ptr) -> i32;
     "_imp__WSASocketW@24", I20: wsa_socket(i32, i32, i32, Ptr, u32, u32) -> usize;
 }
 
@@ -304,6 +307,15 @@ unsafe extern "system" fn get_file_info(_: Ptr, _: u32, _: Ptr, _: u32) -> i32 {
 /// XP doesn't know WSA_FLAG_NO_HANDLE_INHERIT. We never start other programs, so it's not needed.
 unsafe extern "system" fn wsa_socket(af: i32, ty: i32, proto: i32, info: Ptr, group: u32, flags: u32) -> usize {
     unsafe { WSASocketA(af, ty, proto, info, group, flags & !0x80) }
+}
+
+/// std passes extra settings (for Ctrl+Z) that came after XP; documented there as "must be null".
+unsafe extern "system" fn read_console(h: Ptr, buf: Ptr, n: u32, got: *mut u32, _control: Ptr) -> i32 {
+    unsafe {
+        let f = GetProcAddress(GetModuleHandleA(c"kernel32.dll".as_ptr() as _), c"ReadConsoleW".as_ptr() as _);
+        let f: unsafe extern "system" fn(Ptr, Ptr, u32, *mut u32, Ptr) -> i32 = std::mem::transmute(f);
+        f(h, buf, n, got, null_mut())
+    }
 }
 
 // ---------------------------------------------------------------- per-thread data

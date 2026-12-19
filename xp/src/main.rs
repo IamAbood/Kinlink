@@ -19,6 +19,7 @@ mod stun;
 mod mf {
     pub use crate::codec::SoftEncoder as HwEncoder;
 }
+mod report;
 mod screen;
 mod session;
 mod settings;
@@ -44,11 +45,14 @@ fn pick_name() -> Identity {
         print!("\nPick a username (2-20 letters or numbers): ");
         let _ = std::io::stdout().flush();
         let mut name = String::new();
-        if std::io::stdin().lock().read_line(&mut name).unwrap_or(0) == 0 {
-            std::process::exit(1);
+        match std::io::stdin().lock().read_line(&mut name) {
+            Ok(0) => report::fatal("Couldn't read the name you typed (empty)."),
+            Err(e) => report::fatal(&format!("Couldn't read the name you typed: {e}")),
+            Ok(_) => report::note("name typed"),
         }
         if crypto::valid_new_name(name.trim()) {
             let id = Identity::new(name.trim());
+            report::note("keys made");
             if !id.save() {
                 println!("(Couldn't save it: you'll be asked again next time.)");
             }
@@ -59,11 +63,17 @@ fn pick_name() -> Identity {
 
 fn main() {
     applog::init();
+    report::init();
+    if std::env::args().any(|a| a == "--crashtest") {
+        unsafe { std::arch::asm!("ud2") };
+    }
     println!("Kinlink for Windows XP - test {}", env!("CARGO_PKG_VERSION"));
     let me = Identity::load().unwrap_or_else(pick_name);
     println!("\nThis PC's ID:  {}\nAdd it as a friend in Kinlink on your other PC.\nClose this window to stop.\n", me.id());
 
+    report::note("going online");
     let sig = Signal::start(me, settings::data_dir().map(|d| d.join("friends.json")), || {});
+    report::note("online part started");
     let (tx, lines) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for l in std::io::stdin().lock().lines().map_while(Result::ok) {

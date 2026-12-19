@@ -1,6 +1,6 @@
 [package]
 name = "kinlink-xp"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 authors = ["Abdulkareem Alsaou"]
 edition = "2024"
@@ -25,3 +25,4 @@ x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 [profile.release]
 panic = "abort"
+debug = "line-tables-only"
