@@ -76,6 +76,7 @@ import! {
     "_imp__FlsGetValue@4", I18: fls_get(u32) -> Ptr;
     "_imp__FlsSetValue@8", I19: fls_set(u32, Ptr) -> i32;
     "_imp__ReadConsoleW@20", I21: read_console(Ptr, Ptr, u32, *mut u32, Ptr) -> i32;
+    "_imp__WideCharToMultiByte@32", I22: to_utf8(u32, u32, Ptr, i32, Ptr, i32, Ptr, Ptr) -> i32;
     "_imp__WSASocketW@24", I20: wsa_socket(i32, i32, i32, Ptr, u32, u32) -> usize;
 }
 
@@ -309,12 +310,24 @@ unsafe extern "system" fn wsa_socket(af: i32, ty: i32, proto: i32, info: Ptr, gr
     unsafe { WSASocketA(af, ty, proto, info, group, flags & !0x80) }
 }
 
+/// The real kernel32 function behind one of ours.
+unsafe fn real(name: &std::ffi::CStr) -> Ptr {
+    unsafe { GetProcAddress(GetModuleHandleA(c"kernel32.dll".as_ptr() as _), name.as_ptr() as _) }
+}
+
 /// std passes extra settings (for Ctrl+Z) that came after XP; documented there as "must be null".
 unsafe extern "system" fn read_console(h: Ptr, buf: Ptr, n: u32, got: *mut u32, _control: Ptr) -> i32 {
     unsafe {
-        let f = GetProcAddress(GetModuleHandleA(c"kernel32.dll".as_ptr() as _), c"ReadConsoleW".as_ptr() as _);
-        let f: unsafe extern "system" fn(Ptr, Ptr, u32, *mut u32, Ptr) -> i32 = std::mem::transmute(f);
+        let f: unsafe extern "system" fn(Ptr, Ptr, u32, *mut u32, Ptr) -> i32 = std::mem::transmute(real(c"ReadConsoleW"));
         f(h, buf, n, got, null_mut())
+    }
+}
+
+/// XP fails on WC_ERR_INVALID_CHARS (0x80), which std uses for everything typed in the console.
+unsafe extern "system" fn to_utf8(cp: u32, flags: u32, from: Ptr, n: i32, to: Ptr, cap: i32, default: Ptr, used: Ptr) -> i32 {
+    unsafe {
+        let f: unsafe extern "system" fn(u32, u32, Ptr, i32, Ptr, i32, Ptr, Ptr) -> i32 = std::mem::transmute(real(c"WideCharToMultiByte"));
+        f(cp, flags & !0x80, from, n, to, cap, default, used)
     }
 }
 
@@ -464,6 +477,14 @@ mod tests {
             std::thread::spawn(|| X.with(|_| ())).join().unwrap();
         }
         assert_eq!(GONE.load(SeqCst), 3);
+    }
+
+    /// The flag XP refuses is gone: a lone surrogate would fail with it.
+    #[test]
+    fn utf8_flag() {
+        let (from, mut to) = ([0x61u16, 0xD800], [0u8; 8]);
+        let n = unsafe { super::to_utf8(65001, 0x80, from.as_ptr() as _, 2, to.as_mut_ptr() as _, 8, super::null_mut(), super::null_mut()) };
+        assert!(n > 1 && to[0] == b'a');
     }
 
     /// Overwriting a file with something shorter leaves nothing of the old one.
