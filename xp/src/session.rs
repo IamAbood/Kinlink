@@ -1,9 +1,10 @@
 //! One friend watching this PC: answers their Kinlink app and streams the screen to it.
-//! View only for now: mouse and keyboard messages are ignored.
+//! Their mouse and keyboard only work if this PC's owner allowed control.
 use crate::codec::{SoftEncoder, VideoEncoder};
 use crate::crypto::{self, Cipher, PKT_PUNCH};
-use crate::proto::{CHUNK, Msg, VERSION, decode, encode};
-use crate::screen::Screen;
+use crate::input::Hands;
+use crate::proto::{CHUNK, Input, Msg, VERSION, decode, encode};
+use crate::screen::{Cursor, Screen};
 use crate::{net, stun};
 use anyhow::Result;
 use std::net::{SocketAddr, UdpSocket};
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FPS: u32 = 15;
+const FPS: u32 = 30;
 /// Old CPUs and old networks: never more than this, whatever the guest asks for.
 const MAX_MBPS: u32 = 6;
 
@@ -24,6 +25,7 @@ struct Shared {
     stop: AtomicBool,
     max_h: AtomicU32,
     mbps: AtomicU32,
+    control: bool,
 }
 
 impl Shared {
@@ -44,14 +46,15 @@ pub fn open() -> Result<(UdpSocket, Vec<SocketAddr>)> {
 }
 
 /// Streams until the guest leaves; returns why it ended.
-pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, quit: &AtomicBool) -> String {
+pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, control: bool, quit: &AtomicBool) -> String {
     let sid = cipher.session;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
-    let sh = Arc::new(Shared { sock, cipher, guest: Mutex::new(None), keyframe: AtomicBool::new(true), stop: AtomicBool::new(false), max_h: AtomicU32::new(0), mbps: AtomicU32::new(4) });
+    let sh = Arc::new(Shared { sock, cipher, guest: Mutex::new(None), keyframe: AtomicBool::new(true), stop: AtomicBool::new(false), max_h: AtomicU32::new(0), mbps: AtomicU32::new(4), control });
     let punch = crypto::punch_packet(sid);
     let (start, mut seen) = (Instant::now(), Instant::now());
     let mut video: Option<thread::JoinHandle<()>> = None;
     let mut buf = vec![0u8; 65536];
+    let mut hands = Hands::default();
     let why = loop {
         if quit.load(SeqCst) {
             sh.send(&Msg::Bye);
@@ -85,7 +88,7 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, quit: 
                 break "they use a different Kinlink version";
             }
             Msg::Hello { .. } => {
-                sh.send(&Msg::Welcome { monitors: vec!["Windows XP screen".into()], current: 0, audio_rate: 0, mouse: false, keyboard: false, gamepad: false });
+                sh.send(&Msg::Welcome { monitors: vec!["Windows XP screen".into()], current: 0, audio_rate: 0, mouse: control, keyboard: control, gamepad: false });
                 if video.is_none() {
                     crate::plog!("guest connected from {from}");
                     let s = sh.clone();
@@ -98,6 +101,12 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, quit: 
                 }
             }
             Msg::Ping { t, .. } => sh.send(&Msg::Pong { t }),
+            Msg::Input(i) if control => {
+                hands.apply(i);
+                if i == Input::CtrlAltDel {
+                    sh.send(&Msg::Info("Windows XP doesn't let apps press Ctrl+Alt+Del: opened the Task Manager instead".into()));
+                }
+            }
             Msg::KeyframeRequest => sh.keyframe.store(true, SeqCst),
             Msg::SetQuality { max_height, mbps } => {
                 sh.max_h.store(max_height, SeqCst);
@@ -119,6 +128,7 @@ fn stream(sh: &Shared) -> Result<()> {
     let (mut now, mut last) = (Vec::new(), Vec::new());
     let mut cur: Option<(Screen, SoftEncoder)> = None;
     let (mut frame, mut mbps, mut still) = (0u32, 0, 0);
+    let mut cursor = Cursor::default();
     let (mut report, mut frames, mut busy) = (Instant::now(), 0, Duration::ZERO);
     while !sh.stop.load(SeqCst) {
         let t0 = Instant::now();
@@ -135,7 +145,14 @@ fn stream(sh: &Shared) -> Result<()> {
             enc.set_bitrate(want * 1_000_000);
             mbps = want;
         }
-        if screen.grab(&mut now) {
+        if sh.control {
+            // Their app draws the cursor itself, so it moves without any delay.
+            if let Some(c) = cursor.changed(sh.keyframe.load(SeqCst)) {
+                sh.send(&c);
+            }
+            sh.send(&cursor.position(screen.screen));
+        }
+        if screen.grab(&mut now, !sh.control) {
             still = if now == last { still + 1 } else { 0 };
             let key = sh.keyframe.swap(false, SeqCst);
             // A still screen: a few more frames to sharpen it, then nothing until it changes.
@@ -161,7 +178,8 @@ fn stream(sh: &Shared) -> Result<()> {
             crate::plog!("video: {frames} frames in 10 s, {:.0}% busy", busy.as_secs_f32() * 10.0);
             (report, frames, busy) = (Instant::now(), 0, Duration::ZERO);
         }
-        thread::sleep(gap.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
+        // Slow PC: rest half as long as each frame took, so its own programs still get to run.
+        thread::sleep(gap.saturating_sub(t0.elapsed()).max(t0.elapsed() / 2).max(Duration::from_millis(1)));
     }
     Ok(())
 }

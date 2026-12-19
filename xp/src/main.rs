@@ -1,4 +1,4 @@
-//! Kinlink for Windows XP, test version: friends can connect and see this PC's screen.
+//! Kinlink for Windows XP, test version: friends can see and control this PC.
 //! A plain console window; the friends, encryption and video code is the real app's.
 #![allow(dead_code)]
 #[path = "../../native/src/applog.rs"]
@@ -20,6 +20,7 @@ mod clock;
 mod mf {
     pub use crate::codec::SoftEncoder as HwEncoder;
 }
+mod input;
 mod report;
 mod screen;
 mod session;
@@ -68,6 +69,7 @@ fn main() {
     if std::env::args().any(|a| a == "--crashtest") {
         unsafe { std::arch::asm!("ud2") };
     }
+    no_click_freeze();
     println!("Kinlink for Windows XP - test {}", env!("CARGO_PKG_VERSION"));
     let me = Identity::load().unwrap_or_else(pick_name);
     println!("\nThis PC's ID:  {}\nAdd it as a friend in Kinlink on your other PC.\nClose this window to stop.\n", me.id());
@@ -99,10 +101,10 @@ fn main() {
                     let r = Request { from, req, eph, addrs };
                     if busy.load(SeqCst) {
                         sig.send(&from, Sig::ConnectNo { req, reason: "already has someone watching".into() });
-                    } else if f.auto_connect {
-                        accept(&sig, r, &busy, &quit);
+                    } else if f.auto_connect && f.allow_mouse {
+                        accept(&sig, r, true, &busy, &quit);
                     } else {
-                        println!("\n{} wants to see this screen.\n  y = yes,  a = always allow them,  n = no   (then press Enter)", f.display());
+                        println!("\n{} wants to see and control this PC.\n  y = yes,  a = always allow them,  v = only let them watch,  n = no   (then press Enter)", f.display());
                         asking = Some(r);
                     }
                 }
@@ -129,12 +131,12 @@ fn main() {
         if let Some(r) = asking.take() {
             if l == "a" {
                 if let Some(mut f) = sig.friend(&r.from) {
-                    f.auto_connect = true;
+                    (f.auto_connect, f.allow_mouse, f.allow_keyboard) = (true, true, true);
                     sig.update(f);
                 }
             }
-            if yes {
-                accept(&sig, r, &busy, &quit);
+            if yes || l == "v" {
+                accept(&sig, r, yes, &busy, &quit);
             } else {
                 sig.send(&r.from, Sig::ConnectNo { req: r.req, reason: "declined".into() });
             }
@@ -151,7 +153,26 @@ fn main() {
     }
 }
 
-fn accept(sig: &Signal, r: Request, busy: &Arc<AtomicBool>, quit: &Arc<AtomicBool>) {
+/// Clicking in a console window can pause the whole app ("QuickEdit"), and a friend may click there.
+fn no_click_freeze() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n: i32) -> *mut std::ffi::c_void;
+        fn GetConsoleMode(h: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(h: *mut std::ffi::c_void, mode: u32) -> i32;
+    }
+    const QUICK_EDIT: u32 = 0x40;
+    const EXTENDED_FLAGS: u32 = 0x80;
+    let mut mode = 0;
+    unsafe {
+        let h = GetStdHandle(-10);
+        if GetConsoleMode(h, &mut mode) != 0 {
+            SetConsoleMode(h, mode & !QUICK_EDIT | EXTENDED_FLAGS);
+        }
+    }
+}
+
+fn accept(sig: &Signal, r: Request, control: bool, busy: &Arc<AtomicBool>, quit: &Arc<AtomicBool>) {
     let Some(name) = sig.friend(&r.from).map(|f| f.display()) else { return };
     busy.store(true, SeqCst);
     quit.store(false, SeqCst);
@@ -163,7 +184,7 @@ fn accept(sig: &Signal, r: Request, busy: &Arc<AtomicBool>, quit: &Arc<AtomicBoo
                 let cipher = eph.cipher(&r.eph, id, false);
                 sig.send(&r.from, Sig::ConnectOk { req: r.req, session: id, eph: eph.public, addrs });
                 println!("{name} is connecting. Type stop and press Enter to end it.");
-                println!("Session with {name} ended: {}", session::run(sock, cipher, r.addrs, &quit));
+                println!("Session with {name} ended: {}", session::run(sock, cipher, r.addrs, control, &quit));
             }
             Err(e) => {
                 println!("Network problem: {e:#}");
