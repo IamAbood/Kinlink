@@ -1,6 +1,6 @@
 [package]
 name = "kinlink-xp"
-version = "0.2.4"
+version = "0.2.5"
 license = "MIT"
 authors = ["Abdulkareem Alsaou"]
 edition = "2024"
@@ -25,6 +25,8 @@ x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 [profile.release]
 panic = "abort"
+lto = true
+codegen-units = 1
 debug = "line-tables-only"
 
 # yasm (standing in for nasm, see nasm.cmd) does not take the debug flag.
