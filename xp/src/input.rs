@@ -4,7 +4,7 @@ use crate::proto::Input;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, SetCursorPos};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
 #[derive(Default)]
 pub struct Hands {
@@ -13,10 +13,7 @@ pub struct Hands {
     /// Since the last report: events sent, events Windows refused, and its last error.
     sent: u32,
     refused: u32,
-    /// Only worked from a new thread.
-    fresh: u32,
     error: u32,
-    explained: u8,
 }
 
 #[link(name = "user32")]
@@ -85,25 +82,7 @@ impl Hands {
                 }
             }
         }
-        // Maybe it's only this thread: try from a fresh one, and with moves the plain way.
-        let copy = ins.to_vec();
-        if std::thread::spawn(move || unsafe { SendInput(&copy, size_of::<INPUT>() as i32) == copy.len() as u32 }).join().unwrap_or(false) {
-            self.fresh += 1;
-            return;
-        }
-        if let [i] = ins {
-            let m = unsafe { i.Anonymous.mi };
-            if i.r#type == INPUT_MOUSE && m.dwFlags == MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE {
-                let (w, h) = crate::screen::screen_size();
-                let _ = unsafe { SetCursorPos(m.dx * (w - 1) / 65535, m.dy * (h - 1) / 65535) };
-            }
-        }
         self.refused += 1;
-        // At the first refusal, and once more after it has gone on for a while.
-        if self.explained == 0 || (self.explained == 1 && self.refused > 50) {
-            self.explained += 1;
-            std::thread::spawn(|| crate::report::note(&crate::refused::explain()));
-        }
     }
 
     /// What happened since the last call, for the log; and whether Windows is refusing input.
@@ -111,8 +90,7 @@ impl Hands {
         let (n, bad, e) = (std::mem::take(&mut self.sent), std::mem::take(&mut self.refused), self.error);
         let mut name = [0u16; 64];
         let len = unsafe { GetClassNameW(GetForegroundWindow(), &mut name) }.max(0) as usize;
-        let fresh = std::mem::take(&mut self.fresh);
-        let line = format!("input: {n} sent, {fresh} by a new thread, {bad} refused (error {e}), held keys {:x?} buttons {:?}, in front: {}", self.keys, self.buttons, String::from_utf16_lossy(&name[..len]));
+        let line = format!("input: {n} sent, {bad} refused (error {e}), held keys {:x?} buttons {:?}, in front: {}", self.keys, self.buttons, String::from_utf16_lossy(&name[..len]));
         (line, (bad > 0).then_some(e))
     }
 

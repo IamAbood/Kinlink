@@ -75,7 +75,7 @@ pub fn run(sock: UdpSocket, cipher: Cipher, guest_addrs: Vec<SocketAddr>, contro
             let (line, refused) = hands.report();
             crate::report::note(&line);
             if let Some(e) = refused {
-                sh.send(&Msg::Info(format!("Windows XP is refusing the mouse and keyboard (error {e})")));
+                sh.send(&Msg::Info(format!("The XP PC is blocking the mouse and keyboard (error {e}): allow Kinlink in its antivirus")));
             }
         }
         let Ok((n, from)) = sh.sock.recv_from(&mut buf) else { continue };
