@@ -137,7 +137,7 @@ fn stream(sh: &Shared) -> Result<()> {
     let mut cur: Option<(Screen, SoftEncoder)> = None;
     let (mut frame, mut mbps, mut still) = (0u32, 0, 0);
     let mut cursor = Cursor::default();
-    let (mut report, mut frames, mut busy) = (Instant::now(), 0, Duration::ZERO);
+    let (mut report, mut frames, mut busy, mut looking, mut encoding) = (Instant::now(), 0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
     while !sh.stop.load(SeqCst) {
         let t0 = Instant::now();
         let (max_h, want) = (sh.max_h.load(SeqCst), sh.mbps.load(SeqCst));
@@ -160,13 +160,18 @@ fn stream(sh: &Shared) -> Result<()> {
             }
             sh.send(&cursor.position(screen.screen));
         }
-        if screen.grab(&mut now, !sh.control) {
+        let t1 = Instant::now();
+        let got = screen.grab(&mut now, !sh.control);
+        looking += t1.elapsed();
+        if got {
             still = if now == last { still + 1 } else { 0 };
             let key = sh.keyframe.swap(false, SeqCst);
             // A still screen: a few more frames to sharpen it, then nothing until it changes.
             if key || still < 8 {
                 let t = net::now_us();
+                let t1 = Instant::now();
                 let (data, key) = enc.encode(&now, key)?;
+                encoding += t1.elapsed();
                 if !data.is_empty() {
                     frame = frame.wrapping_add(1);
                     let count = data.len().div_ceil(CHUNK) as u16;
@@ -184,8 +189,8 @@ fn stream(sh: &Shared) -> Result<()> {
         busy += t0.elapsed();
         if report.elapsed() > Duration::from_secs(10) {
             // To the file only: printing waits while someone has a menu open on our window.
-            crate::report::note(&format!("video: {frames} frames in 10 s, {:.0}% busy", busy.as_secs_f32() * 10.0));
-            (report, frames, busy) = (Instant::now(), 0, Duration::ZERO);
+            crate::report::note(&format!("video: {frames} frames in 10 s, {:.0}% busy, {}x{}, capture {} ms, encode {} ms", busy.as_secs_f32() * 10.0, screen.size.0, screen.size.1, looking.as_millis(), encoding.as_millis()));
+            (report, frames, busy, looking, encoding) = (Instant::now(), 0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         }
         // Slow PC: rest half as long as each frame took, so its own programs still get to run.
         thread::sleep(gap.saturating_sub(t0.elapsed()).max(t0.elapsed() / 2).max(Duration::from_millis(1)));
