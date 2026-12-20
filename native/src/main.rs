@@ -214,7 +214,14 @@ fn main() {
             std::thread::sleep(Duration::from_millis(5));
         }
         println!("monitors: {mons}, all-screens picture {}x{}; host: {}", size.0, size.1, h.status().encoder);
-        let ok = size.0 > 0;
+        // The guest turns the host's microphone on and off (a few seconds, stays on this PC).
+        c.set_host_mic(true);
+        std::thread::sleep(Duration::from_secs(2));
+        let (on, host_on) = (c.host_mic(), h.mic_on());
+        c.set_host_mic(false);
+        std::thread::sleep(Duration::from_secs(1));
+        println!("host mic from guest: on {on}/{host_on}, off again {}", !c.host_mic() && !h.mic_on());
+        let ok = size.0 > 0 && on && host_on && !c.host_mic();
         println!("{}", if ok { "PASS" } else { "FAIL" });
         std::process::exit(if ok { 0 } else { 1 });
     }

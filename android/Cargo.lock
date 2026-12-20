@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "pclone-android"
-version = "0.38.1-beta"
+version = "0.38.2-beta"
 dependencies = [
  "android_logger",
  "anyhow",

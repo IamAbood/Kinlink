@@ -890,6 +890,10 @@ or have permission to use."), 11.5, t::MUTED());
                                 act = Some("pad");
                             }
                         });
+                        let pc_mic = c.host_mic();
+                        if choice(ui, pc_mic, &if pc_mic { tr("PC mic on: you hear the PC's room") } else { tr("Turn on the PC's mic") }, w) {
+                            c.set_host_mic(!pc_mic);
+                        }
                         let (talking, mic_err) = c.voice_status();
                         if !talking.is_empty() {
                             ui.label(RichText::new(trf("Talking: {}", &[&talking.join(", ")])).color(t::MINT_SOFT()));

@@ -61,6 +61,9 @@ pub enum Msg {
     ShellOut(String),
     /// A short note for the guest ("Starting Dota 2…").
     Info(String),
+    /// Guest -> host: turn the host's microphone on or off (only for guests with full control).
+    /// Host -> guests: whether it's on now.
+    HostMic(bool),
 }
 
 /// Splits text into pieces that fit in one datagram.

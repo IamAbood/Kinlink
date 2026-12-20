@@ -361,6 +361,7 @@ impl Host {
         if let Some(v) = &*self.r.0.voice.lock().unwrap() {
             v.set_mic(on);
         }
+        self.r.0.broadcast(&Msg::HostMic(self.mic_on()));
     }
     pub fn mic_on(&self) -> bool {
         self.r.0.voice.lock().unwrap().as_ref().is_some_and(|v| v.mic_on())
@@ -673,7 +674,8 @@ fn on_packet(sh: &Arc<Shared>, idx: usize, from: SocketAddr, pkt: &[u8]) {
         }
         let perms = sh.sessions.lock().unwrap().iter().find(|s| s.id == sid).map(|s| s.perms).unwrap_or_default();
         let names = monitors().into_iter().map(|m| m.name).collect();
-        return reply(&Msg::Welcome {
+        let mic = sh.voice.lock().unwrap().as_ref().is_some_and(|v| v.mic_on());
+        reply(&Msg::Welcome {
             monitors: names,
             current: sh.monitor.load(SeqCst),
             audio_rate: sh.audio_rate.load(SeqCst),
@@ -681,6 +683,7 @@ fn on_packet(sh: &Arc<Shared>, idx: usize, from: SocketAddr, pkt: &[u8]) {
             keyboard: perms.keyboard,
             gamepad: perms.gamepad,
         });
+        return reply(&Msg::HostMic(mic));
     }
     if !is_active {
         return;
@@ -765,6 +768,23 @@ fn on_packet(sh: &Arc<Shared>, idx: usize, from: SocketAddr, pkt: &[u8]) {
                 }
             };
             reply(&Msg::Info(text));
+        }
+        Msg::HostMic(on) => {
+            // Someone who controls the PC could turn it on anyway; anyone else can't.
+            if !(perms.mouse && perms.keyboard) {
+                return reply(&Msg::Info("The host hasn't given you mouse and keyboard control.".into()));
+            }
+            let name = sh.sessions.lock().unwrap().iter().find(|s| s.id == sid).map(|s| s.name.clone()).unwrap_or_default();
+            let now = sh.voice.lock().unwrap().as_ref().map(|v| {
+                v.set_mic(on);
+                v.mic_on()
+            });
+            crate::plog!("host: {name} turned the microphone {}", if on { "on" } else { "off" });
+            if now == Some(true) && on {
+                // Never silently: the person at this PC must know they can be heard.
+                crate::notify::toast(&crate::i18n::tlf("{} turned on this PC's microphone", &[&name]), &crate::i18n::tl("Turn it off in Kinlink (This PC → Talk to guests)."));
+            }
+            sh.broadcast(&Msg::HostMic(now == Some(true)));
         }
         // The guest terminal was removed on purpose (security): never run a guest's commands.
         Msg::Shell(_) => {}

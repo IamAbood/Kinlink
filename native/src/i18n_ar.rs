@@ -204,6 +204,10 @@ pub fn get(en: &str) -> Option<&'static str> {
         // ---- session menu
         "Hide menu" => "إخفاء القائمة",
         "Mic on" => "المايك يعمل",
+        "PC mic on: you hear the PC's room" => "مايك الكمبيوتر يعمل: تسمع ما حوله",
+        "Turn on the PC's mic" => "شغّل مايك الكمبيوتر",
+        "{} turned on this PC's microphone" => "{} شغّل مايك هذا الكمبيوتر",
+        "Turn it off in Kinlink (This PC → Talk to guests)." => "أطفئه من Kinlink (هذا الكمبيوتر ← تحدث مع الضيوف).",
         "Mic off" => "المايك مغلق",
         "Voice chat · Ctrl+Alt+Shift+V · use headphones" => "دردشة صوتية · Ctrl+Alt+Shift+V · استخدم سماعات",
         "Send file" => "إرسال ملف",
