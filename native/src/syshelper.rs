@@ -270,7 +270,7 @@ fn launch_helper(session: u32, exe: &std::path::Path) -> Result<HANDLE> {
 }
 
 fn service_main(_args: Vec<OsString>) {
-    use windows_service::service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType};
+    use windows_service::service::{SessionChangeReason, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType};
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
     let stop = Arc::new(AtomicBool::new(false));
     let session_changed = Arc::new(AtomicBool::new(false));
@@ -280,8 +280,13 @@ fn service_main(_args: Vec<OsString>) {
             s2.store(true, SeqCst);
             ServiceControlHandlerResult::NoError
         }
-        ServiceControl::SessionChange(_) => {
+        // A new sign-in needs a new helper. Locking doesn't: restarting it right then left guests
+        // without the lock screen.
+        ServiceControl::SessionChange(p) if matches!(p.reason, SessionChangeReason::SessionLogon | SessionChangeReason::ConsoleConnect) => {
             c2.store(true, SeqCst);
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::SessionChange(_) => {
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,

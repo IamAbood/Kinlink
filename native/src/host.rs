@@ -886,6 +886,9 @@ fn video_loop(sh: Arc<Shared>) {
     let (mut secure, mut last_check, mut last_connect) = (false, Instant::now() - Duration::from_secs(10), Instant::now() - Duration::from_secs(10));
     let (mut fw, mut fh) = (0usize, 0usize);
     let (mut awake, mut last_nudge) = (false, Instant::now() - Duration::from_secs(60));
+    // What the lock-screen path did, for the log: (pictures, empty answers, errors, last error, since).
+    let mut lock_log = (0u32, 0u32, 0u32, String::new(), Instant::now());
+    let mut helper_missing = false;
 
     while !sh.stop.load(SeqCst) {
         let targets: Vec<(SocketAddr, usize, Arc<Cipher>)> = sh.sessions.lock().unwrap().iter().map(|s| (s.addr, s.sock, s.cipher.clone())).collect();
@@ -929,10 +932,19 @@ fn video_loop(sh: Arc<Shared>) {
             last_connect = Instant::now();
             for slot in [&sh.helper, &sh.helper_in] {
                 if slot.lock().unwrap().is_none() {
-                    if let Ok(l) = crate::syshelper::Link::connect() {
-                        *slot.lock().unwrap() = Some(l);
+                    match crate::syshelper::Link::connect() {
+                        Ok(l) => *slot.lock().unwrap() = Some(l),
+                        Err(e) if !helper_missing && crate::syshelper::service_state().0 => {
+                            helper_missing = true;
+                            crate::plog!("host: lock-screen helper not reachable: {e:#}");
+                        }
+                        Err(_) => {}
                     }
                 }
+            }
+            if helper_missing && sh.helper.lock().unwrap().is_some() {
+                helper_missing = false;
+                crate::plog!("host: lock-screen helper connected");
             }
         }
         if last_check.elapsed() > Duration::from_millis(400) {
@@ -940,10 +952,13 @@ fn video_loop(sh: Arc<Shared>) {
             let s = sh.helper.lock().unwrap().as_mut().map(|l| l.secure());
             // PCLONE_FORCE_HELPER=1 (tests): stream through the helper even on the normal desktop.
             let now = matches!(s, Some(Ok(true))) || (s.is_some() && std::env::var_os("PCLONE_FORCE_HELPER").is_some());
-            if matches!(s, Some(Err(_))) {
+            if let Some(Err(e)) = &s {
+                crate::plog!("host: lock-screen helper stopped answering: {e:#}");
                 *sh.helper.lock().unwrap() = None;
             }
             if now != secure {
+                crate::plog!("host: {} (helper: {})", if now { "lock screen or admin prompt is up" } else { "back on the normal desktop" }, if s.is_some() { "yes" } else { "no" });
+                lock_log = (0, 0, 0, String::new(), Instant::now());
                 secure = now;
                 cap = None;
                 sh.keyframe.store(true, SeqCst);
@@ -967,9 +982,20 @@ fn video_loop(sh: Arc<Shared>) {
                     frame = bgra;
                     (fw, fh) = (w, h);
                     dirty = true;
+                    lock_log.0 += 1;
                 }
-                Some(Ok(None)) => {}
-                Some(Err(_)) | None => thread::sleep(Duration::from_millis(50)),
+                Some(Ok(None)) => lock_log.1 += 1,
+                Some(Err(e)) => {
+                    lock_log.2 += 1;
+                    lock_log.3 = format!("{e:#}");
+                    thread::sleep(Duration::from_millis(50));
+                }
+                None => thread::sleep(Duration::from_millis(50)),
+            }
+            if lock_log.4.elapsed() > Duration::from_secs(10) {
+                let (p, e, x, last, _) = &lock_log;
+                crate::plog!("host: lock screen: {p} pictures, {e} unchanged, {x} errors{} ({fw}x{fh})", if last.is_empty() { String::new() } else { format!(", last: {last}") });
+                lock_log = (0, 0, 0, String::new(), Instant::now());
             }
         } else if sh.window.load(SeqCst) != 0 {
             // One window only. If it closes, guests keep the last picture: never fall back to
