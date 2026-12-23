@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, TouchPhase, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::platform::android::activity::AndroidApp;
 use winit::window::{Window, WindowId};
@@ -66,6 +66,9 @@ pub struct App {
     client: Option<Client>,
     outgoing: Option<Outgoing>,
     peer: String,
+    /// The host we are connected to, and getting back to it after the connection dropped.
+    peer_pub: Option<Pub>,
+    reconnect: Option<client::Reconnect>,
     name_input: String,
     add_input: String,
     message: Option<String>,
@@ -104,6 +107,8 @@ impl App {
             client: None,
             outgoing: None,
             peer: String::new(),
+            peer_pub: None,
+            reconnect: None,
             name_input: String::new(),
             add_input: String::new(),
             message: None,
@@ -190,7 +195,9 @@ impl App {
         self.message = None;
     }
 
+    /// Also stops reconnecting: the person chose to stop.
     fn cancel_outgoing(&mut self) {
+        self.reconnect = None;
         if let (Some(o), Some(s)) = (self.outgoing.take(), &self.signal) {
             s.send(&o.to, Sig::Cancel { req: o.req });
         }
@@ -207,6 +214,7 @@ impl App {
     }
 
     fn disconnect(&mut self, why: Option<String>) {
+        self.reconnect = None;
         self.window_flags(false);
         self.zoom = 1.0;
         self.pad_mode = false;
@@ -240,6 +248,8 @@ impl App {
                         let Some((sock, mine)) = o.prep.lock().unwrap().take() else { return };
                         let cipher = mine.cipher(&eph, session, true);
                         self.peer = o.name.clone();
+                        self.peer_pub = Some(o.to);
+                        self.reconnect = None;
                         let c = Client::start(sock, addrs, cipher, o.name, self.waker());
                         let (_, h, mbps, sharp) = PHONE_PRESETS[self.preset];
                         c.set_quality(h, mbps);
@@ -252,6 +262,7 @@ impl App {
                     }
                     Sig::ConnectNo { req, reason } if req == o.req => {
                         let name = self.outgoing.take().unwrap().name;
+                        self.reconnect = None;
                         self.message = Some(format!("{name} {reason}"));
                     }
                     _ => {}
@@ -438,7 +449,24 @@ impl App {
         }
         if let Some(c) = &self.client {
             if let State::Failed(e) = c.state() {
-                self.disconnect(Some(e));
+                let back = c.dropped().then_some(()).and(self.peer_pub).map(|p| client::Reconnect::new(p, self.peer.clone()));
+                self.disconnect(Some(if back.is_some() { tlf("Connection lost. Reconnecting to {}…", &[&self.peer]) } else { e }));
+                self.reconnect = back;
+            }
+        }
+        if self.client.is_none() && self.outgoing.is_none() {
+            match self.reconnect.as_mut().map(|r| r.due()) {
+                Some(None) => {
+                    let name = self.reconnect.take().unwrap().name;
+                    self.message = Some(tlf("Couldn't reconnect to {}", &[&name]));
+                }
+                Some(Some(true)) => {
+                    let (to, name) = self.reconnect.as_ref().map(|r| (r.to, r.name.clone())).unwrap();
+                    let keep = self.reconnect.take();
+                    self.connect_to(to, name);
+                    self.reconnect = keep;
+                }
+                _ => {}
             }
         }
         let Some(state) = &mut self.egui_state else { return };
@@ -728,8 +756,12 @@ or have permission to use."), 11.5, t::MUTED());
         }
         // A host that never answers.
         if self.outgoing.as_ref().is_some_and(|o| o.at.elapsed() > Duration::from_secs(60)) {
+            let keep = self.reconnect.take();
             self.cancel_outgoing();
-            self.message = Some(tl("No answer. Is the PC on and running Kinlink?"));
+            if keep.is_none() {
+                self.message = Some(tl("No answer. Is the PC on and running Kinlink?"));
+            }
+            self.reconnect = keep;
         }
     }
 
@@ -1102,15 +1134,17 @@ impl ApplicationHandler<()> for App {
         self.redraw();
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let events = self.signal.as_ref().map(|s| s.take_events()).unwrap_or_default();
         let any = !events.is_empty();
         for e in events {
             self.on_event(e);
         }
-        if any || self.client.is_some() || self.outgoing.is_some() {
+        if any || self.client.is_some() || self.outgoing.is_some() || self.reconnect.is_some() {
             self.redraw();
         }
+        // While waiting to reconnect, look again every second.
+        el.set_control_flow(if self.reconnect.is_some() { ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1)) } else { ControlFlow::Wait });
     }
 }
 

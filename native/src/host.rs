@@ -117,6 +117,8 @@ struct Shared {
     helper_in: Arc<Mutex<Option<crate::syshelper::Link>>>,
     /// Guests watching from a browser (see web.rs).
     web: Mutex<Vec<WebGuest>>,
+    /// Guests whose connection dropped, and when: they may come back without being asked again.
+    dropped: Mutex<Vec<(String, Instant)>>,
 }
 
 struct WebGuest {
@@ -255,6 +257,7 @@ impl Host {
             helper: Arc::new(Mutex::new(None)),
             helper_in: Arc::new(Mutex::new(None)),
             web: Mutex::new(Vec::new()),
+            dropped: Mutex::new(Vec::new()),
         });
         sh.injector.lock().unwrap().helper = Some(sh.helper_in.clone());
         {
@@ -306,6 +309,15 @@ impl Host {
 
     pub fn status(&self) -> HostStatus {
         self.r.0.status.lock().unwrap().clone()
+    }
+
+    /// Their connection dropped in the last 3 minutes (once: the answer is used up).
+    pub fn take_dropped(&self, name: &str) -> bool {
+        let mut d = self.r.0.dropped.lock().unwrap();
+        d.retain(|(_, t)| t.elapsed() < Duration::from_secs(180));
+        let found = d.iter().any(|(n, _)| n == name);
+        d.retain(|(n, _)| n != name);
+        found
     }
 
     /// Disconnects one guest by name (host's "Disconnect" button).
@@ -596,8 +608,9 @@ fn net_loop(sh: Arc<Shared>, idx: usize) {
         if let Ok((n, from)) = sh.socks[idx].recv_from(&mut buf) {
             on_packet(&sh, idx, from, &buf[..n]);
         }
-        let dead: Vec<u64> = sh.sessions.lock().unwrap().iter().filter(|s| s.last_seen.elapsed() > Duration::from_secs(6)).map(|s| s.id).collect();
-        for id in dead {
+        let dead: Vec<(u64, String)> = sh.sessions.lock().unwrap().iter().filter(|s| s.last_seen.elapsed() > Duration::from_secs(6)).map(|s| (s.id, s.name.clone())).collect();
+        for (id, name) in dead {
+            sh.dropped.lock().unwrap().push((name, Instant::now()));
             sh.end_session(id, "connection lost");
         }
         sh.pending.lock().unwrap().retain(|_, p| p.expires > Instant::now());

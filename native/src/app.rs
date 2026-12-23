@@ -148,6 +148,9 @@ pub struct App {
     outgoing: Option<Outgoing>,
     client: Option<Client>,
     peer: String,
+    /// The host we are connected to (friend connections only: invites are single-use).
+    peer_pub: Option<Pub>,
+    reconnect: Option<client::Reconnect>,
     message: Option<(String, Instant)>,
     add_text: String,
     /// Kinlink PCs heard on this network.
@@ -255,6 +258,8 @@ impl App {
             outgoing: None,
             client: None,
             peer: String::new(),
+            peer_pub: None,
+            reconnect: None,
             message: None,
             add_text: String::new(),
             lan: crate::lan::Lan::start(),
@@ -494,7 +499,9 @@ impl App {
         }
     }
 
+    /// Also stops reconnecting: the person chose to stop.
     fn cancel_outgoing(&mut self) {
+        self.reconnect = None;
         crate::plog!("connect: request cancelled");
         if let (Some(o), Some(s)) = (self.outgoing.take(), &self.signal) {
             s.send_to(&o.name, &o.to, Sig::Cancel { req: o.req });
@@ -543,6 +550,10 @@ impl App {
                 } else if f.auto_connect {
                     self.toast(tlf("{} connected to this PC", &[&f.id()]));
                     self.accept_incoming(r);
+                } else if self.host.as_ref().is_some_and(|h| h.take_dropped(&f.id())) {
+                    crate::plog!("host: {} is back after their connection dropped", f.id());
+                    self.toast(tlf("{} reconnected", &[&f.id()]));
+                    self.accept_incoming(r);
                 } else if !self.popups.iter().any(|p| p.from == from && p.req == req) {
                     self.popups.push(r);
                     self.show_window();
@@ -562,10 +573,12 @@ impl App {
                         };
                         let cipher = mine.cipher(&eph, session, true);
                         self.peer = o.name.clone();
+                        self.peer_pub = sig.friend(&o.to).map(|_| o.to);
                         self.client = Some(Client::start(sock, addrs, cipher, o.name, self.waker()));
                     }
                     Sig::ConnectNo { req, reason } if req == o.req => {
                         let name = self.outgoing.take().unwrap().name;
+                        self.reconnect = None;
                         self.toast(format!("{name} {reason}"));
                     }
                     _ => {}
@@ -679,6 +692,7 @@ impl App {
     }
 
     fn leave_stream(&mut self, msg: Option<String>) {
+        self.reconnect = None;
         self.chat_open = false;
         self.bubble = None;
         if let Some(c) = self.client.take() {
@@ -2929,17 +2943,40 @@ Updating the graphics driver usually fixes this.");
         if let Some(c) = &self.client {
             match c.state() {
                 State::Connected { .. } if !self.streaming => {
+                    self.reconnect = None;
                     self.enter_stream();
                     self.apply_quality();
                 }
-                State::Failed(why) => self.leave_stream(Some(why)),
+                State::Failed(why) => {
+                    let back = c.dropped().then_some(()).and(self.peer_pub).map(|p| client::Reconnect::new(p, self.peer.clone()));
+                    self.leave_stream(Some(if back.is_some() { tlf("Connection lost. Reconnecting to {}…", &[&self.peer]) } else { why }));
+                    self.reconnect = back;
+                }
                 _ => {}
             }
         }
         if self.outgoing.as_ref().is_some_and(|o| o.at.elapsed() > Duration::from_secs(45)) {
             let name = self.outgoing.as_ref().unwrap().name.clone();
+            let keep = self.reconnect.take();
             self.cancel_outgoing();
-            self.toast(tlf("No answer from {}", &[&name]));
+            self.reconnect = keep;
+            if self.reconnect.is_none() {
+                self.toast(tlf("No answer from {}", &[&name]));
+            }
+        }
+        if self.client.is_none() && self.outgoing.is_none() {
+            match self.reconnect.as_mut().map(|r| r.due()) {
+                Some(None) => {
+                    let name = self.reconnect.take().unwrap().name;
+                    self.toast(tlf("Couldn't reconnect to {}", &[&name]));
+                }
+                Some(Some(true)) => {
+                    let (to, name) = self.reconnect.as_ref().map(|r| (r.to, r.name.clone())).unwrap();
+                    crate::plog!("connect: reconnecting to {name}");
+                    self.connect_with(to, name, None);
+                }
+                _ => {}
+            }
         }
         let expired: Vec<IncomingReq> = {
             let (old, keep) = std::mem::take(&mut self.popups).into_iter().partition(|p| p.at.elapsed() > Duration::from_secs(30));

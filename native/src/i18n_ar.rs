@@ -204,6 +204,9 @@ pub fn get(en: &str) -> Option<&'static str> {
         // ---- session menu
         "Hide menu" => "إخفاء القائمة",
         "Mic on" => "المايك يعمل",
+        "Connection lost. Reconnecting to {}…" => "انقطع الاتصال. جارٍ إعادة الاتصال بـ {}…",
+        "Couldn't reconnect to {}" => "تعذرت إعادة الاتصال بـ {}",
+        "{} reconnected" => "{} عاد للاتصال",
         "PC mic on: you hear the PC's room" => "مايك الكمبيوتر يعمل: تسمع ما حوله",
         "Turn on the PC's mic" => "شغّل مايك الكمبيوتر",
         "{} turned on this PC's microphone" => "{} شغّل مايك هذا الكمبيوتر",

@@ -73,6 +73,8 @@ pub fn prepare_socket() -> std::io::Result<(UdpSocket, Vec<SocketAddr>)> {
 
 struct Shared {
     stop: AtomicBool,
+    /// The connection died on its own (not ended by either side): worth reconnecting.
+    dropped: AtomicBool,
     sock: UdpSocket,
     cipher: Cipher,
     targets: Vec<SocketAddr>,
@@ -127,6 +129,32 @@ impl Shared {
     }
 }
 
+/// Trying to get back to a host after the connection dropped: every few seconds, for 3 minutes.
+pub struct Reconnect {
+    pub to: crate::crypto::Pub,
+    pub name: String,
+    until: Instant,
+    next: Instant,
+}
+
+impl Reconnect {
+    pub fn new(to: crate::crypto::Pub, name: String) -> Self {
+        Self { to, name, until: Instant::now() + Duration::from_secs(180), next: Instant::now() + Duration::from_secs(1) }
+    }
+    /// Some(true) = try now, Some(false) = wait, None = give up.
+    pub fn due(&mut self) -> Option<bool> {
+        let now = Instant::now();
+        if now > self.until {
+            return None;
+        }
+        let go = now >= self.next;
+        if go {
+            self.next = now + Duration::from_secs(5);
+        }
+        Some(go)
+    }
+}
+
 pub struct Client {
     sh: Arc<Shared>,
 }
@@ -138,6 +166,7 @@ impl Client {
         crate::plog!("connect: host {peer} said yes; its addresses {targets:?}; punching through...");
         let sh = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
             sock,
             cipher,
             targets: targets.into_iter().filter(|a| a.is_ipv4()).collect(), // ponytail: client is IPv4-only
@@ -309,6 +338,10 @@ impl Client {
     pub fn set_host_mic(&self, on: bool) {
         self.sh.send(&Msg::HostMic(on));
     }
+    /// Ended because the connection died (not on purpose).
+    pub fn dropped(&self) -> bool {
+        self.sh.dropped.load(SeqCst)
+    }
     pub fn mouse_captured(&self) -> bool {
         self.sh.mouse_captured.load(SeqCst)
     }
@@ -383,6 +416,7 @@ fn control_loop(sh: Arc<Shared>) {
         }
         sh.send(&Msg::Ping { t: now_us(), lost: sh.lost.load(SeqCst) });
         if sh.last_pong.lock().unwrap().elapsed() > Duration::from_secs(6) {
+            sh.dropped.store(true, SeqCst);
             return sh.fail("Connection lost".into());
         }
         if last_clip.elapsed() > Duration::from_millis(400) {
