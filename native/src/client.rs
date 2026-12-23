@@ -109,6 +109,8 @@ struct Shared {
     sharp: AtomicBool,
     /// The host's microphone is on.
     host_mic: AtomicBool,
+    /// A game on the host took the mouse (send relative moves).
+    mouse_captured: AtomicBool,
 }
 
 impl Shared {
@@ -164,6 +166,7 @@ impl Client {
             games: Mutex::new(Vec::new()),
             sharp: AtomicBool::new(false),
             host_mic: AtomicBool::new(false),
+            mouse_captured: AtomicBool::new(false),
             wake: Box::new(wake),
         });
         {
@@ -305,6 +308,9 @@ impl Client {
     /// Hear the host PC's microphone (the host must have given full control).
     pub fn set_host_mic(&self, on: bool) {
         self.sh.send(&Msg::HostMic(on));
+    }
+    pub fn mouse_captured(&self) -> bool {
+        self.sh.mouse_captured.load(SeqCst)
     }
     pub fn host_mic(&self) -> bool {
         self.sh.host_mic.load(SeqCst)
@@ -533,6 +539,10 @@ fn recv_loop(sh: Arc<Shared>) {
                 g.extend(v);
                 g.sort_by_key(|n| n.to_lowercase());
                 g.dedup();
+                (sh.wake)();
+            }
+            Msg::MouseCaptured(on) => {
+                sh.mouse_captured.store(on, SeqCst);
                 (sh.wake)();
             }
             Msg::HostMic(on) => {

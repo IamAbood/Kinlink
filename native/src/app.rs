@@ -191,6 +191,9 @@ pub struct App {
     over_overlay: bool,
     cursor_visible: bool,
     relative: bool,
+    /// The mouse was locked because a game on the host took it (unlocks when the game lets go).
+    auto_relative: bool,
+    auto_relative_done: bool,
     mods: [bool; 3],
     res_idx: usize,
     qual_idx: usize,
@@ -284,6 +287,8 @@ impl App {
             over_overlay: false,
             cursor_visible: true,
             relative: false,
+            auto_relative: false,
+            auto_relative_done: false,
             mods: [false; 3],
             res_idx: 0,
             qual_idx: 3,
@@ -681,6 +686,7 @@ impl App {
         }
         self.streaming = false;
         self.relative = false;
+        (self.auto_relative, self.auto_relative_done) = (false, false);
         self.mods = [false; 3];
         kbhook::set_active(false);
         self.set_cursor_visible(true);
@@ -735,11 +741,31 @@ impl App {
 
     fn set_relative(&mut self, on: bool) {
         self.relative = on;
+        self.auto_relative = false;
         if let Some(w) = self.window() {
             let mode = if on { CursorGrabMode::Locked } else { CursorGrabMode::None };
             if w.set_cursor_grab(mode).is_err() && on {
                 let _ = w.set_cursor_grab(CursorGrabMode::Confined);
             }
+        }
+    }
+
+    /// Games (Minecraft, shooters) hide the host's cursor and keep re-centring it: positions
+    /// make it jump about and leave the screen, so send movements instead while they do.
+    fn follow_game_mouse(&mut self) {
+        let Some(c) = &self.client else { return };
+        let game = self.streaming && c.mouse_captured() && matches!(c.state(), State::Connected { mouse: true, .. });
+        let focused = self.window().is_some_and(|w| w.has_focus());
+        if game && focused && !self.relative && !self.auto_relative_done {
+            self.set_relative(true);
+            self.auto_relative = true;
+            self.auto_relative_done = true; // once per grab: Ctrl+Alt+Shift+R frees it for good
+            self.toast(tr("Game mode: the mouse is locked to the game · Ctrl+Alt+Shift+R frees it"));
+        } else if !game {
+            if self.auto_relative {
+                self.set_relative(false);
+            }
+            self.auto_relative_done = false;
         }
     }
 
@@ -2783,6 +2809,7 @@ Updating the graphics driver usually fixes this.");
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.track_sessions();
+        self.follow_game_mouse();
         let picked = self.picked.lock().unwrap().take();
         if let Some(p) = picked {
             self.send_path(&p);

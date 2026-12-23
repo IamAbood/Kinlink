@@ -219,6 +219,7 @@ pub fn get(en: &str) -> Option<&'static str> {
         "Windowed" => "نافذة",
         "Fullscreen" => "ملء الشاشة",
         "Lock mouse" => "قفل الماوس",
+        "Game mode: the mouse is locked to the game · Ctrl+Alt+Shift+R frees it" => "وضع الألعاب: الماوس مقفول على اللعبة · Ctrl+Alt+Shift+R لتحريره",
         "For games · Ctrl+Alt+Shift+R to unlock" => "للألعاب · Ctrl+Alt+Shift+R لإلغاء القفل",
         "Hide all" => "إخفاء الكل",
         "Hides the menu button too · Ctrl+Alt+Shift+O brings it back" => "يخفي زر القائمة أيضًا · Ctrl+Alt+Shift+O لإظهاره",

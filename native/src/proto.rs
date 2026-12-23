@@ -64,6 +64,9 @@ pub enum Msg {
     /// Guest -> host: turn the host's microphone on or off (only for guests with full control).
     /// Host -> guests: whether it's on now.
     HostMic(bool),
+    /// Host -> guests: a game took the mouse (cursor hidden and held in place), so guests
+    /// should send relative moves instead of positions.
+    MouseCaptured(bool),
 }
 
 /// Splits text into pieces that fit in one datagram.

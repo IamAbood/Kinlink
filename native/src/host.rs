@@ -889,6 +889,7 @@ fn video_loop(sh: Arc<Shared>) {
     // What the lock-screen path did, for the log: (pictures, empty answers, errors, last error, since).
     let mut lock_log = (0u32, 0u32, 0u32, String::new(), Instant::now());
     let mut helper_missing = false;
+    let (mut captured, mut last_captured_check) = (false, Instant::now());
 
     while !sh.stop.load(SeqCst) {
         let targets: Vec<(SocketAddr, usize, Arc<Cipher>)> = sh.sessions.lock().unwrap().iter().map(|s| (s.addr, s.sock, s.cipher.clone())).collect();
@@ -962,6 +963,17 @@ fn video_loop(sh: Arc<Shared>) {
                 secure = now;
                 cap = None;
                 sh.keyframe.store(true, SeqCst);
+            }
+        }
+        if last_captured_check.elapsed() > Duration::from_millis(250) || sh.keyframe.load(SeqCst) {
+            last_captured_check = Instant::now();
+            let now = !secure && sh.window.load(SeqCst) == 0 && game_has_mouse();
+            if now != captured || sh.keyframe.load(SeqCst) {
+                if now != captured {
+                    crate::plog!("host: a game {} the mouse", if now { "took" } else { "let go of" });
+                }
+                captured = now;
+                sh.broadcast(&Msg::MouseCaptured(now));
             }
         }
         if secure {
@@ -1370,4 +1382,21 @@ fn upnp(sh: Arc<Shared>) {
         }
     }
     let _ = gw.remove_port(igd_next::PortMappingProtocol::UDP, port);
+}
+
+/// A game has the mouse: the cursor is hidden and held inside a smaller area (games and
+/// Minecraft do both; a cursor hidden only while typing isn't held anywhere).
+fn game_has_mouse() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetCursorInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN};
+    unsafe {
+        let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let mut clip = RECT::default();
+        if GetCursorInfo(&mut ci).is_err() || GetClipCursor(&mut clip).is_err() {
+            return false;
+        }
+        let hidden = ci.flags.0 & CURSOR_SHOWING.0 == 0;
+        let held = clip.right - clip.left < GetSystemMetrics(SM_CXVIRTUALSCREEN) || clip.bottom - clip.top < GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        hidden && held
+    }
 }
