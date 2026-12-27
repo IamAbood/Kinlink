@@ -83,7 +83,11 @@ impl VideoEncoder for SoftEncoder {
 }
 
 /// Decoded picture, I420 planes tightly packed.
+#[derive(Default)]
 pub struct Frame {
+    /// The picture is here instead (planes empty): it never left the graphics card.
+    #[cfg(windows)]
+    pub gpu: Option<std::sync::Arc<crate::mf::GpuTex>>,
     pub w: usize,
     pub h: usize,
     pub y: Vec<u8>,
@@ -160,6 +164,8 @@ impl VideoDecoder {
             y: plane(yuv.y(), sy, w, h),
             u: plane(yuv.u(), su, w / 2, h / 2),
             v: plane(yuv.v(), sv, w / 2, h / 2),
+            #[cfg(windows)]
+            gpu: None,
         }))
     }
 }
@@ -171,6 +177,8 @@ mod tests {
     /// Encode a synthetic image and decode it back; colors must survive within codec tolerance.
     #[test]
     fn soft_roundtrip() {
+        #[cfg(windows)]
+        let _turn = crate::mf::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let (w, h) = (320, 240);
         let mut bgra = vec![0u8; w * h * 4];
         for px in bgra.chunks_mut(4) {

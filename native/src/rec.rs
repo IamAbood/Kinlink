@@ -51,7 +51,11 @@ pub fn save_png(f: &Frame) -> Result<PathBuf> {
     let mut enc = png::Encoder::new(file, f.w as u32, f.h as u32);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?.write_image_data(&to_rgb(f))?;
+    let rgb = match &f.gpu {
+        Some(g) => g.read_bgra()?.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect(),
+        None => to_rgb(f),
+    };
+    enc.write_header()?.write_image_data(&rgb)?;
     Ok(path)
 }
 

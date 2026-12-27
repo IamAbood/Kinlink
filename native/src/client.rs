@@ -47,6 +47,9 @@ pub struct Stats {
     /// Capture -> decoded. Only meaningful when host and client share a clock (same PC).
     pub e2e_ms: f64,
     pub lost: u32,
+    /// Packets rebuilt from spare data, and packets that had to be sent again.
+    pub repaired: u32,
+    pub resent: u32,
     pub audio_packets: u32,
 }
 
@@ -451,11 +454,51 @@ struct Assembly {
     first_seen: Instant,
     last_packet: Instant,
     asked: Option<Instant>,
+    spares: Vec<Spare>,
+}
+
+struct Spare {
+    group: usize,
+    groups: usize,
+    last: usize,
+    data: Vec<u8>,
+}
+
+/// The spare packets for one encoded frame. Neighbours go into different groups, so losing a few
+/// packets in a row can be repaired too.
+pub fn spares(frame: &[u8], groups: usize) -> Vec<Vec<u8>> {
+    let mut out = vec![Vec::new(); groups];
+    for (i, chunk) in frame.chunks(crate::proto::CHUNK).enumerate() {
+        let s: &mut Vec<u8> = &mut out[i % groups];
+        s.resize(s.len().max(chunk.len()), 0);
+        s.iter_mut().zip(chunk).for_each(|(a, b)| *a ^= b);
+    }
+    out
 }
 
 impl Assembly {
+    /// Rebuilds packets from spare data where only one of a group is missing; how many.
+    fn repair(&mut self) -> u32 {
+        let (count, mut n) = (self.parts.len(), 0);
+        for s in &self.spares {
+            let mut gone = (s.group..count).step_by(s.groups).filter(|i| self.parts[*i].is_none());
+            let (Some(i), None) = (gone.next(), gone.next()) else { continue };
+            let mut data = s.data.clone();
+            for k in (s.group..count).step_by(s.groups).filter(|k| *k != i) {
+                data.iter_mut().zip(self.parts[k].iter().flatten()).for_each(|(a, b)| *a ^= b);
+            }
+            if i == count - 1 {
+                data.truncate(s.last);
+            }
+            self.parts[i] = Some(data);
+            self.got += 1;
+            n += 1;
+        }
+        n
+    }
+
     fn new(now: Instant) -> Self {
-        Self { parts: Vec::new(), got: 0, key: false, t: 0, first_seen: now, last_packet: now, asked: None }
+        Self { parts: Vec::new(), got: 0, key: false, t: 0, first_seen: now, last_packet: now, asked: None, spares: Vec::new() }
     }
     fn complete(&self) -> bool {
         !self.parts.is_empty() && self.got == self.parts.len()
@@ -471,9 +514,34 @@ struct Frames {
     resend: bool,
     packets: u32,
     missing: u32,
+    repaired: u32,
+    resent: u32,
 }
 
 impl Frames {
+    fn repair(&mut self, frame: u32) {
+        let n = self.map.get_mut(&frame).map_or(0, |a| a.repair());
+        self.repaired += n;
+        self.missing += n;
+    }
+
+    fn add_spare(&mut self, now: Instant, frame: u32, count: u16, key: bool, t: u64, s: Spare) {
+        if self.last_done.is_some_and(|d| frame <= d) || count == 0 || s.group >= s.groups {
+            return;
+        }
+        let a = self.map.entry(frame).or_insert_with(|| Assembly::new(now));
+        if a.parts.is_empty() {
+            a.parts = vec![None; count as usize];
+            (a.key, a.t) = (key, t);
+        }
+        if a.parts.len() != count as usize || a.spares.iter().any(|o| o.group == s.group) {
+            return;
+        }
+        a.last_packet = now;
+        a.spares.push(s);
+        self.repair(frame);
+    }
+
     fn add(&mut self, now: Instant, frame: u32, idx: u16, count: u16, key: bool, t: u64, data: Vec<u8>) {
         if self.last_done.is_some_and(|d| frame <= d) || idx >= count {
             return;
@@ -490,6 +558,9 @@ impl Frames {
         a.got += 1;
         a.last_packet = now;
         self.packets += 1;
+        if !a.spares.is_empty() {
+            self.repair(frame);
+        }
     }
 
     /// The next frame to decode, and whether frames before it are missing.
@@ -523,13 +594,14 @@ impl Frames {
         for (&id, a) in &mut self.map {
             let quiet = now.saturating_duration_since(a.last_packet);
             // Give packets that merely arrive out of order a moment.
-            let late = quiet > Duration::from_millis(if id < newest { 2 } else { 10 });
+            let late = quiet > Duration::from_millis(if id < newest || !a.spares.is_empty() { 2 } else { 10 });
             if a.complete() || !late || (only_key && !a.key) || a.asked.is_some_and(|t| now.saturating_duration_since(t) < again) {
                 continue;
             }
             let idx: Vec<u16> = a.parts.iter().enumerate().filter(|(_, p)| p.is_none()).map(|(i, _)| i as u16).take(400).collect();
             if a.asked.is_none() {
                 self.missing += idx.len().max(1) as u32;
+                self.resent += idx.len().max(1) as u32;
             }
             a.asked = Some(now);
             out.push((id, idx));
@@ -600,6 +672,7 @@ fn recv_loop(sh: Arc<Shared>) {
     let mut short_wait = false;
     // PCLONE_LOSS=5 (tests): throw away 5% of the video packets.
     let loss: f64 = std::env::var("PCLONE_LOSS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let (mut seconds, mut direct) = (0u32, false);
     let mut need_key = true;
     let mut last_key_req = Instant::now() - Duration::from_secs(1);
     let mut _audio_stream: Option<cpal::Stream> = None;
@@ -707,7 +780,13 @@ fn recv_loop(sh: Arc<Shared>) {
                 rtt = Duration::from_micros(now_us().saturating_sub(t));
                 sh.stats.lock().unwrap().rtt_ms = rtt.as_secs_f64() * 1000.0;
             }
-            Msg::Resend { .. } => frames.resend = true,
+            Msg::Resend { .. } => {
+                if !frames.resend {
+                    frames.resend = true;
+                    // "I can use spare data" (hosts before 0.40 ignore it).
+                    sh.send(&Msg::Spare { frame: 0, group: 0, groups: 0, count: 0, key: false, t: 0, last: 0, data: Vec::new() });
+                }
+            }
             Msg::Audio { pcm, .. } => {
                 if let Some(r) = recorder.as_mut() {
                     let _ = r.audio(&pcm);
@@ -772,12 +851,18 @@ fn recv_loop(sh: Arc<Shared>) {
                 sh.send(&ack);
             }
             Msg::ClipboardAck { seq } => sh.clip.lock().unwrap().on_ack(seq),
-            Msg::Video { frame, idx, count, key, t, data } => {
+            msg @ (Msg::Video { .. } | Msg::Spare { .. }) => {
                 if loss > 0.0 && rand::random::<f64>() * 100.0 < loss {
                     continue;
                 }
-                bytes += data.len();
-                frames.add(now, frame, idx, count, key, t, data);
+                bytes += len;
+                match msg {
+                    Msg::Video { frame, idx, count, key, t, data } => frames.add(now, frame, idx, count, key, t, data),
+                    Msg::Spare { frame, group, groups, count, key, t, last, data } => {
+                        frames.add_spare(now, frame, count, key, t, Spare { group: group as usize, groups: groups as usize, last: last as usize, data });
+                    }
+                    _ => {}
+                }
                 while let Some((a, gap)) = frames.next() {
                     queueing.frame(now, now_us() as i64 - a.t as i64);
                     if gap && !a.key {
@@ -810,6 +895,10 @@ fn recv_loop(sh: Arc<Shared>) {
                             } else if let Some(r) = recorder.as_mut() {
                                 let _ = r.video(&data, a.key);
                             }
+                            #[cfg(windows)]
+                            {
+                                direct = f.gpu.is_some();
+                            }
                             let f = Arc::new(f);
                             *sh.last.lock().unwrap() = Some(f.clone());
                             dec_time += t0.elapsed().as_secs_f64() * 1000.0;
@@ -836,6 +925,14 @@ fn recv_loop(sh: Arc<Shared>) {
             st.decode_ms = dec_time / n.max(1) as f64;
             st.e2e_ms = e2e / n.max(1) as f64;
             st.lost = sh.lost.load(SeqCst);
+            (st.repaired, st.resent) = (frames.repaired, frames.resent);
+            seconds += 1;
+            if seconds % 30 == 5 {
+                crate::plog!(
+                    "video: {:.0} fps, ping {:.0} ms, decode {:.1} ms{}, {:.1} Mbps; since the start: {} pictures lost, {} packets repaired, {} sent again, slowed down {}x",
+                    st.fps, st.rtt_ms, st.decode_ms, if direct { " (direct)" } else { "" }, st.mbps, st.lost, st.repaired, st.resent, sh.congested.load(SeqCst)
+                );
+            }
             (n, bytes, dec_time, e2e, tick) = (0, 0, 0.0, 0.0, Instant::now());
         }
     }
@@ -1041,6 +1138,39 @@ mod tests {
         put(&mut f, ms(410), 8, 0, true);
         put(&mut f, ms(410), 8, 1, true);
         assert!(f.next().is_some_and(|(a, _)| a.key));
+    }
+
+    #[test]
+    fn spare_data_replaces_lost_packets() {
+        let now = Instant::now();
+        // 1, 2, 7 and 30 packets, the last one short; every possible run of `groups` lost packets.
+        for (size, groups) in [(500, 1), (1500, 1), (7000, 2), (32_500, 6)] {
+            let frame: Vec<u8> = (0..size).map(|i| (i * 31 + i / 256) as u8).collect();
+            let chunks: Vec<&[u8]> = frame.chunks(crate::proto::CHUNK).collect();
+            let count = chunks.len();
+            let extra = spares(&frame, groups);
+            for from in 0..count {
+                let mut f = Frames { resend: true, ..Default::default() };
+                let lost = from..from + groups;
+                for (g, data) in extra.iter().enumerate().take(groups / 2) {
+                    // Some spare packets overtake the video.
+                    f.add_spare(now, 1, count as u16, true, 0, Spare { group: g, groups, last: chunks[count - 1].len(), data: data.clone() });
+                }
+                for (i, c) in chunks.iter().enumerate().filter(|(i, _)| !lost.contains(i)) {
+                    f.add(now, 1, i as u16, count as u16, true, 0, c.to_vec());
+                }
+                for (g, data) in extra.iter().enumerate().skip(groups / 2) {
+                    f.add_spare(now, 1, count as u16, true, 0, Spare { group: g, groups, last: chunks[count - 1].len(), data: data.clone() });
+                }
+                let (a, _) = f.next().unwrap_or_else(|| panic!("{count} packets, lost {lost:?}"));
+                assert!(a.parts.into_iter().flatten().flatten().eq(frame.iter().copied()));
+            }
+        }
+        // Nonsense from the network must not crash.
+        let mut f = Frames::default();
+        f.add_spare(now, 1, 3, false, 0, Spare { group: 0, groups: 0, last: 9, data: vec![1] });
+        f.add_spare(now, 1, 1, false, 0, Spare { group: 5, groups: 9, last: 60_000, data: vec![] });
+        assert!(f.next().is_none());
     }
 
     #[test]

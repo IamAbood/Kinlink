@@ -90,6 +90,8 @@ struct Session {
     mbps: u32,
     sharp: bool,
     last_lost: u32,
+    /// Understands spare packets (0.40+).
+    spare: bool,
 }
 
 struct Shared {
@@ -121,6 +123,8 @@ struct Shared {
     dropped: Mutex<Vec<(String, Instant)>>,
     /// Packets of the last frames, for guests that lost some.
     sent: Mutex<VecDeque<(u32, Vec<Vec<u8>>)>>,
+    /// Until then (now_us), send more spare data: a guest just lost packets that it didn't cover.
+    more_spare: std::sync::atomic::AtomicU64,
 }
 
 /// How many frames `sent` keeps: about a second at 60 fps, enough for the slowest round trip.
@@ -264,6 +268,7 @@ impl Host {
             web: Mutex::new(Vec::new()),
             dropped: Mutex::new(Vec::new()),
             sent: Mutex::new(VecDeque::new()),
+            more_spare: std::sync::atomic::AtomicU64::new(0),
         });
         sh.injector.lock().unwrap().helper = Some(sh.helper_in.clone());
         {
@@ -692,6 +697,7 @@ fn on_packet(sh: &Arc<Shared>, idx: usize, from: SocketAddr, pkt: &[u8]) {
                 mbps: sh.cfg.max_mbps,
                 sharp: false,
                 last_lost: 0,
+                spare: false,
             });
             crate::plog!("host: guest connected from {from}");
             sh.keyframe.store(true, SeqCst); // the new guest needs a full picture
@@ -753,7 +759,13 @@ fn on_packet(sh: &Arc<Shared>, idx: usize, from: SocketAddr, pkt: &[u8]) {
                 }
             }
         }
+        Msg::Spare { .. } => {
+            if let Some(s) = sh.sessions.lock().unwrap().iter_mut().find(|s| s.id == sid) {
+                s.spare = true;
+            }
+        }
         Msg::Resend { frame, idx } => {
+            sh.more_spare.store(now_us() + 30_000_000, SeqCst);
             let sent = sh.sent.lock().unwrap();
             if let Some((_, pkts)) = sent.iter().find(|(f, _)| *f == frame) {
                 let all = 0..if idx.is_empty() { pkts.len() } else { 0 };
@@ -945,7 +957,7 @@ fn video_loop(sh: Arc<Shared>) {
     let (mut captured, mut last_captured_check) = (false, Instant::now());
 
     while !sh.stop.load(SeqCst) {
-        let targets: Vec<(SocketAddr, usize, Arc<Cipher>)> = sh.sessions.lock().unwrap().iter().map(|s| (s.addr, s.sock, s.cipher.clone())).collect();
+        let targets: Vec<(SocketAddr, usize, Arc<Cipher>, bool)> = sh.sessions.lock().unwrap().iter().map(|s| (s.addr, s.sock, s.cipher.clone(), s.spare)).collect();
         let web_on = !sh.web.lock().unwrap().is_empty();
         if targets.is_empty() && !web_on {
             if let Some(r) = recorder.take() {
@@ -1348,10 +1360,21 @@ fn video_loop(sh: Arc<Shared>) {
         let mut pkts = Vec::with_capacity(count as usize);
         for (i, chunk) in data.chunks(CHUNK).enumerate() {
             let plain = encode(&Msg::Video { frame: frame_id, idx: i as u16, count, key, t, data: chunk.to_vec() });
-            for (addr, sock, cipher) in &targets {
+            for (addr, sock, cipher, _) in &targets {
                 let _ = sh.socks[*sock].send_to(&cipher.seal(&plain), addr);
             }
             pkts.push(plain);
+        }
+        if targets.iter().any(|t| t.3) {
+            // About 5% extra normally, 20% for a while after losses.
+            let groups = (count as usize).div_ceil(if now_us() < sh.more_spare.load(SeqCst) { 5 } else { 20 });
+            let last = ((data.len() - 1) % CHUNK + 1) as u16;
+            for (g, x) in crate::client::spares(&data, groups).into_iter().enumerate() {
+                let plain = encode(&Msg::Spare { frame: frame_id, group: g as u16, groups: groups as u16, count, key, t, last, data: x });
+                for (addr, sock, cipher, _) in targets.iter().filter(|t| t.3) {
+                    let _ = sh.socks[*sock].send_to(&cipher.seal(&plain), addr);
+                }
+            }
         }
         {
             let mut sent = sh.sent.lock().unwrap();

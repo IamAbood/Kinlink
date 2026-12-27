@@ -70,6 +70,10 @@ pub enum Msg {
     /// Guest -> host: these packets of a video frame got lost, send them again (none listed = the
     /// whole frame). Host -> guest (contents ignored): this host can do that.
     Resend { frame: u32, idx: Vec<u16> },
+    /// Host -> guest: the XOR of every video packet whose number leaves `group` when divided by
+    /// `groups`; rebuilds one lost packet of those without asking. `last` = size of the frame's
+    /// last packet. Guest -> host (contents ignored): this guest can use them.
+    Spare { frame: u32, group: u16, groups: u16, count: u16, key: bool, t: u64, last: u16, data: Vec<u8> },
 }
 
 /// Splits text into pieces that fit in one datagram.
@@ -158,6 +162,12 @@ mod tests {
     #[test]
     fn file_chunk_fits_after_encryption() {
         let m = Msg::FileChunk { id: u32::MAX, idx: u64::MAX, data: vec![0; crate::files::CHUNK] };
+        assert!(encode(&m).len() + 17 + 16 <= 1200);
+    }
+
+    #[test]
+    fn spare_packet_fits_after_encryption() {
+        let m = Msg::Spare { frame: u32::MAX, group: 1, groups: 2, count: 2, key: true, t: u64::MAX, last: 1, data: vec![0; CHUNK] };
         assert!(encode(&m).len() + 17 + 16 <= 1200);
     }
 

@@ -91,6 +91,9 @@ fn main() {
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest(args.iter().any(|a| a == "--software")));
     }
+    if args.iter().any(|a| a == "--showtest") {
+        std::process::exit(showtest());
+    }
     if args.iter().any(|a| a == "--perftest") {
         std::process::exit(perftest(args.iter().any(|a| a == "--software")));
     }
@@ -1067,7 +1070,7 @@ fn perftest(software: bool) -> i32 {
     for i in 0..10 {
         std::thread::sleep(Duration::from_secs(1));
         let s = g.stats();
-        println!("session: {:.0} fps, {:.1} Mbps, decode {:.1} ms, capture to decoded {:.1} ms, lost {} | host {}", s.fps, s.mbps, s.decode_ms, s.e2e_ms, s.lost, h.status().stats);
+        println!("session: {:.0} fps, {:.1} Mbps, decode {:.1} ms, capture to decoded {:.1} ms, lost {}, repaired {}, resent {} | host {}", s.fps, s.mbps, s.decode_ms, s.e2e_ms, s.lost, s.repaired, s.resent, h.status().stats);
         if i >= 3 {
             (e2e, fps, n) = (e2e + s.e2e_ms, fps + s.fps, n + 1);
         }
@@ -1103,4 +1106,80 @@ fn perftest(software: bool) -> i32 {
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = anim.join();
     if ok { 0 } else { 1 }
+}
+
+/// Watches this PC in a real window (no input rights): direct display, a resolution change, then
+/// the copying way for comparison.
+fn showtest() -> i32 {
+    use std::sync::{atomic::Ordering::SeqCst, Arc};
+    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+    struct T {
+        gfx: Option<render::Gfx>,
+        host: host::Host,
+        client: Option<client::Client>,
+        ctx: egui::Context,
+        from: Instant,
+        step: usize,
+        direct: usize,
+        n: usize,
+        upload: f64,
+        ok: bool,
+    }
+    const STEPS: [&str; 3] = ["direct", "direct, 720p", "copying"];
+    impl winit::application::ApplicationHandler for T {
+        fn resumed(&mut self, el: &ActiveEventLoop) {
+            let attrs = winit::window::Window::default_attributes().with_title("Kinlink test").with_inner_size(winit::dpi::PhysicalSize::new(960, 540)).with_active(false);
+            let w = Arc::new(el.create_window(attrs).unwrap());
+            self.gfx = Some(render::Gfx::new(w).unwrap());
+            let (ce, he) = (crypto::Ephemeral::new(), crypto::Ephemeral::new());
+            self.host.handle().prepare(he.cipher(&ce.public, 1, false), host::Perms::default(), "guest#0001".into());
+            let to = format!("127.0.0.1:{}", self.host.handle().port()).parse().unwrap();
+            self.client = Some(client::Client::start(std::net::UdpSocket::bind("0.0.0.0:0").unwrap(), vec![to], ce.cipher(&he.public, 1, true), "host".into(), || {}));
+            self.from = Instant::now();
+        }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: winit::window::WindowId, e: winit::event::WindowEvent) {
+            if let (winit::event::WindowEvent::Resized(s), Some(g)) = (e, &mut self.gfx) {
+                g.resize(s.width, s.height);
+            }
+        }
+        fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+            let (Some(g), Some(c)) = (&mut self.gfx, &self.client) else { return };
+            if let Some(f) = c.take_frame() {
+                let t = Instant::now();
+                g.upload(&f);
+                let out = self.ctx.run_ui(Default::default(), |_| {});
+                g.render(true, out, &self.ctx);
+                if self.from.elapsed() > Duration::from_millis(1500) {
+                    self.upload += t.elapsed().as_secs_f64() * 1000.0;
+                    self.n += 1;
+                    self.direct += f.gpu.is_some() as usize;
+                }
+            }
+            if self.from.elapsed() > Duration::from_millis(4500) {
+                let s = c.stats();
+                let good = self.n > 20 && self.direct == if self.step < 2 { self.n } else { 0 };
+                self.ok &= good;
+                println!("{}: {} pictures in 3 s ({} direct), decode {:.2} ms + show {:.2} ms, capture to decoded {:.1} ms {}", STEPS[self.step], self.n, self.direct, s.decode_ms, self.upload / self.n.max(1) as f64, s.e2e_ms, if good { "ok" } else { "FAIL" });
+                self.step += 1;
+                match self.step {
+                    1 => {
+                        println!("screenshot: {:?}", c.screenshot().map(|p| std::fs::remove_file(p).is_ok()));
+                        c.set_quality(720, 20);
+                    }
+                    2 => {
+                        c.set_quality(0, 20);
+                        mf::SCREEN_GPU.store(0, SeqCst);
+                    }
+                    _ => el.exit(),
+                }
+                (self.from, self.n, self.direct, self.upload) = (Instant::now(), 0, 0, 0.0);
+            }
+            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(1)));
+        }
+    }
+    let cfg = host::HostConfig { name: "host".into(), port: 47899, max_mbps: 20, fps: 60, hardware: true, upnp: false, record: false, muted_apps: Vec::new() };
+    let mut t = T { gfx: None, host: host::Host::start(cfg).unwrap(), client: None, ctx: egui::Context::default(), from: Instant::now(), step: 0, direct: 0, n: 0, upload: 0.0, ok: true };
+    EventLoop::new().unwrap().run_app(&mut t).unwrap();
+    println!("{}", if t.ok { "PASS" } else { "FAIL" });
+    if t.ok { 0 } else { 1 }
 }
