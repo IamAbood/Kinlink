@@ -3,13 +3,13 @@
 use crate::capture::{monitors, window_rect, Capturer, WindowCapturer};
 use crate::clip::Clip;
 use crate::files::{Progress, Transfers};
-use crate::codec::new_encoder;
+use crate::codec::{new_encoder, VideoEncoder};
 use crate::crypto::{self, Cipher, PKT_PUNCH};
 use crate::input::Injector;
 use crate::proto::{self, decode, encode, Input, Msg, CHUNK, VERSION};
 use crate::{scale, stun};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::*};
 use std::sync::mpsc::{channel, Sender};
@@ -119,7 +119,12 @@ struct Shared {
     web: Mutex<Vec<WebGuest>>,
     /// Guests whose connection dropped, and when: they may come back without being asked again.
     dropped: Mutex<Vec<(String, Instant)>>,
+    /// Packets of the last frames, for guests that lost some.
+    sent: Mutex<VecDeque<(u32, Vec<Vec<u8>>)>>,
 }
+
+/// How many frames `sent` keeps: about a second at 60 fps, enough for the slowest round trip.
+const KEEP_SENT: usize = 64;
 
 struct WebGuest {
     id: u64,
@@ -258,6 +263,7 @@ impl Host {
             helper_in: Arc::new(Mutex::new(None)),
             web: Mutex::new(Vec::new()),
             dropped: Mutex::new(Vec::new()),
+            sent: Mutex::new(VecDeque::new()),
         });
         sh.injector.lock().unwrap().helper = Some(sh.helper_in.clone());
         {
@@ -469,6 +475,10 @@ impl Drop for Host {
 }
 
 impl HostRef {
+    pub fn port(&self) -> u16 {
+        self.0.port
+    }
+
     /// A link anyone can open in a browser to join (valid for an hour).
     pub fn web_link(&self, perms: Perms, watch_party: bool) -> String {
         let weak = Arc::downgrade(&self.0);
@@ -604,6 +614,7 @@ impl HostRef {
 
 fn net_loop(sh: Arc<Shared>, idx: usize) {
     let mut buf = vec![0u8; 65536];
+    crate::codec::hurry();
     while !sh.stop.load(SeqCst) {
         if let Ok((n, from)) = sh.socks[idx].recv_from(&mut buf) {
             on_packet(&sh, idx, from, &buf[..n]);
@@ -618,6 +629,7 @@ fn net_loop(sh: Arc<Shared>, idx: usize) {
 }
 
 fn on_packet(sh: &Arc<Shared>, idx: usize, from: SocketAddr, pkt: &[u8]) {
+    let sock_idx = idx;
     if stun::is_stun(pkt) {
         if let Some((txid, addr)) = stun::parse(pkt) {
             if let Some((t, tx)) = &*sh.stun_wait.lock().unwrap() {
@@ -712,6 +724,7 @@ fn on_packet(sh: &Arc<Shared>, idx: usize, from: SocketAddr, pkt: &[u8]) {
     match m {
         Msg::Ping { t, lost } => {
             reply(&Msg::Pong { t });
+            reply(&Msg::Resend { frame: 0, idx: Vec::new() }); // "I can resend" (older guests ignore it)
             adapt_bitrate(sh, sid, lost);
         }
         Msg::Input(i) => {
@@ -737,6 +750,15 @@ fn on_packet(sh: &Arc<Shared>, idx: usize, from: SocketAddr, pkt: &[u8]) {
                     if !st.notes.contains(&note) {
                         st.notes.push(note);
                     }
+                }
+            }
+        }
+        Msg::Resend { frame, idx } => {
+            let sent = sh.sent.lock().unwrap();
+            if let Some((_, pkts)) = sent.iter().find(|(f, _)| *f == frame) {
+                let all = 0..if idx.is_empty() { pkts.len() } else { 0 };
+                for p in all.chain(idx.iter().map(|i| *i as usize)).filter_map(|i| pkts.get(i)) {
+                    let _ = sh.socks[sock_idx].send_to(&cipher.seal(p), from);
                 }
             }
         }
@@ -870,10 +892,28 @@ fn union_rect(all: &[Capturer]) -> windows::Win32::Foundation::RECT {
     u
 }
 
+enum Enc {
+    /// Takes the captured texture as it is: nothing is copied through memory.
+    Gpu(crate::mf::HwEncoder),
+    Ram(Box<dyn VideoEncoder>),
+}
+
+/// When the next frame may go out. Steady steps, so the rate really is `fps` (counting from "now"
+/// each time made 60 come out as 55); after a pause it starts over instead of catching up.
+fn next_slot_after(slot: Instant, now: Instant, fps: u32) -> Instant {
+    let step = Duration::from_secs_f64(1.0 / fps as f64);
+    if now.saturating_duration_since(slot) > step { now + step } else { slot + step }
+}
+
 fn video_loop(sh: Arc<Shared>) {
+    crate::codec::hurry();
     let mut cap: Option<Capturer> = None;
     let mut wcap: Option<WindowCapturer> = None;
-    let mut enc: Option<Box<dyn crate::codec::VideoEncoder>> = None;
+    let mut enc: Option<Enc> = None;
+    // Off for this capturer once its GPU turned out not to encode.
+    let mut gpu_ok = false;
+    // Repeats of an unchanged picture still to send: they sharpen what the last change left blurry.
+    let mut refine = 0u32;
     let mut enc_size = (0, 0);
     let (mut cur_monitor, mut cur_bitrate) = (u8::MAX, 0);
     let (mut frame, mut scaled) = (Vec::new(), Vec::new());
@@ -1140,6 +1180,10 @@ fn video_loop(sh: Arc<Shared>) {
                     sh.injector.lock().unwrap().set_monitor(c.monitor.rect);
                     sh.status.lock().unwrap().error = None;
                     cap = Some(c);
+                    gpu_ok = sh.cfg.hardware;
+                    if matches!(enc, Some(Enc::Gpu(_))) {
+                        enc = None; // it belongs to the old capturer's device
+                    }
                     frame.clear();
                     sh.keyframe.store(true, SeqCst);
                 }
@@ -1152,8 +1196,10 @@ fn video_loop(sh: Arc<Shared>) {
             }
         }
         let c = cap.as_mut().unwrap();
-        let wait = next_slot.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-        match c.next_frame(wait.as_millis() as u32, &mut frame) {
+        // Nothing to send yet: wait for the screen (it wakes us at once) instead of spinning.
+        let least = if dirty || refine > 0 { 1 } else { 8 };
+        let wait = next_slot.saturating_duration_since(Instant::now()).max(Duration::from_millis(least));
+        match c.grab(wait.as_millis() as u32) {
             Ok(ch) => {
                 dirty |= ch.image;
                 let (visible, cx, cy, version) = c.cursor();
@@ -1178,31 +1224,44 @@ fn video_loop(sh: Arc<Shared>) {
         (fw, fh) = (c.width, c.height);
         }
         let force = sh.keyframe.load(SeqCst);
-        if frame.is_empty() || (!dirty && !force) || Instant::now() < next_slot {
+        let have = cap.as_ref().map_or(!frame.is_empty(), |c| c.texture().is_some());
+        if !have || (!dirty && !force && refine == 0) || Instant::now() < next_slot {
             continue;
         }
         sh.keyframe.store(false, SeqCst);
-        dirty = false;
         let fps = sh.fps();
-        next_slot = Instant::now() + Duration::from_secs_f64(1.0 / fps as f64);
+        // Repeats once the picture stops changing: a second where they're nearly free.
+        let repeats = if matches!(enc, Some(Enc::Gpu(_))) { fps } else { fps / 4 };
+        refine = if dirty || force { repeats } else { refine.saturating_sub(1) };
+        dirty = false;
+        next_slot = next_slot_after(next_slot, Instant::now(), fps);
+        let t = now_us();
 
         // Resolution option (lowest any guest asked for) + even dimensions for the encoder.
         let (max_h, _) = sh.quality();
-        if frame.len() < fw * fh * 4 {
-            continue;
-        }
         let (w, h) = scale::fit(fw, fh, max_h);
-        let src: &[u8] = if (w, h) == (fw, fh) {
-            &frame
-        } else {
-            scale::bilinear(&frame, fw, fh, &mut scaled, w, h);
-            &scaled
-        };
-        if enc.is_none() || enc_size != (w, h) || enc_fps != fps {
+        let on_gpu = gpu_ok && cap.is_some();
+        if enc.is_none() || enc_size != (w, h) || enc_fps != fps || matches!(enc, Some(Enc::Gpu(_))) != on_gpu {
             cur_bitrate = sh.bitrate.load(SeqCst);
-            match new_encoder(w, h, fps, cur_bitrate, sh.cfg.hardware) {
+            enc = None; // let go of the old one first: some GPUs allow few at a time
+            let made = match &cap {
+                Some(c) if on_gpu => match crate::mf::HwEncoder::new_gpu(c.device(), (fw, fh), w, h, fps, cur_bitrate) {
+                    Ok(e) => Ok(Enc::Gpu(e)),
+                    Err(e) => {
+                        crate::plog!("host: can't encode straight from the screen's GPU, copying instead: {e:#}");
+                        gpu_ok = false;
+                        new_encoder(w, h, fps, cur_bitrate, true).map(Enc::Ram)
+                    }
+                },
+                _ => new_encoder(w, h, fps, cur_bitrate, sh.cfg.hardware).map(Enc::Ram),
+            };
+            match made {
                 Ok(e) => {
-                    let what = format!("{} @ {}x{} {} fps", e.name(), w, h, fps);
+                    let name = match &e {
+                        Enc::Gpu(e) => e.name(),
+                        Enc::Ram(e) => e.name(),
+                    };
+                    let what = format!("{name} @ {w}x{h} {fps} fps");
                     crate::plog!("host: encoder {what}");
                     sh.status.lock().unwrap().encoder = what;
                     enc = Some(e);
@@ -1211,24 +1270,50 @@ fn video_loop(sh: Arc<Shared>) {
                 }
                 Err(e) => {
                     sh.status.lock().unwrap().error = Some(format!("Encoder: {e:#}"));
+                    sh.keyframe.store(true, SeqCst);
                     thread::sleep(Duration::from_millis(500));
                     continue;
                 }
             }
         }
-        let e = enc.as_mut().unwrap();
         let br = sh.bitrate.load(SeqCst);
         if br != cur_bitrate {
-            e.set_bitrate(br);
+            match enc.as_mut().unwrap() {
+                Enc::Gpu(e) => e.set_bitrate(br),
+                Enc::Ram(e) => e.set_bitrate(br),
+            }
             cur_bitrate = br;
         }
-        let t = now_us();
         let t0 = Instant::now();
-        let (data, key) = match e.encode(src, force) {
+        let encoded = match enc.as_mut().unwrap() {
+            Enc::Gpu(e) => e.encode_texture(cap.as_ref().and_then(|c| c.texture()).expect("checked above"), force),
+            Enc::Ram(e) => {
+                if let Some(Err(e)) = cap.as_mut().map(|c| c.read(&mut frame)) {
+                    crate::plog!("host: reading the screen: {e:#}");
+                    cap = None;
+                    continue;
+                }
+                if frame.len() < fw * fh * 4 {
+                    continue;
+                }
+                if (w, h) == (fw, fh) {
+                    e.encode(&frame, force)
+                } else {
+                    scale::bilinear(&frame, fw, fh, &mut scaled, w, h);
+                    e.encode(&scaled, force)
+                }
+            }
+        };
+        let (data, key) = match encoded {
             Ok(r) => r,
             Err(err) => {
+                crate::plog!("host: encoder failed: {err:#}");
                 sh.status.lock().unwrap().error = Some(format!("Encode: {err:#}"));
+                if matches!(enc, Some(Enc::Gpu(_))) {
+                    gpu_ok = false; // next try goes through memory
+                }
                 enc = None;
+                sh.keyframe.store(true, SeqCst);
                 continue;
             }
         };
@@ -1260,10 +1345,19 @@ fn video_loop(sh: Arc<Shared>) {
         }
         // ponytail: whole frame sent as one burst per guest; add pacing if big keyframes overflow slow links
         let count = data.len().div_ceil(CHUNK) as u16;
+        let mut pkts = Vec::with_capacity(count as usize);
         for (i, chunk) in data.chunks(CHUNK).enumerate() {
             let plain = encode(&Msg::Video { frame: frame_id, idx: i as u16, count, key, t, data: chunk.to_vec() });
             for (addr, sock, cipher) in &targets {
                 let _ = sh.socks[*sock].send_to(&cipher.seal(&plain), addr);
+            }
+            pkts.push(plain);
+        }
+        {
+            let mut sent = sh.sent.lock().unwrap();
+            sent.push_back((frame_id, pkts));
+            if sent.len() > KEEP_SENT {
+                sent.pop_front();
             }
         }
         frame_id = frame_id.wrapping_add(1);
@@ -1411,5 +1505,26 @@ fn game_has_mouse() -> bool {
         let hidden = ci.flags.0 & CURSOR_SHOWING.0 == 0;
         let held = clip.right - clip.left < GetSystemMetrics(SM_CXVIRTUALSCREEN) || clip.bottom - clip.top < GetSystemMetrics(SM_CYVIRTUALSCREEN);
         hidden && held
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_keep_the_rate() {
+        // Frames noticed 0-3 ms late must still average 60 a second.
+        let start = Instant::now();
+        let (mut slot, mut now) = (start, start);
+        for i in 0..600u64 {
+            now = now.max(slot) + Duration::from_millis(i % 4);
+            slot = next_slot_after(slot, now, 60);
+        }
+        let fps = 600.0 / (slot - start).as_secs_f64();
+        assert!((fps - 60.0).abs() < 0.5, "{fps}");
+        // After a pause: no burst to catch up.
+        let late = slot + Duration::from_secs(5);
+        assert!(next_slot_after(slot, late, 60) > late);
     }
 }

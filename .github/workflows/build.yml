@@ -28,6 +28,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
+          key: asm # caches from before the assembler was set up hold the slow video code
+
+      # yasm (from the Android tools on this machine) builds openh264's fast video code; without
+      # it the build "works" but video is slower.
+      - name: Assembler
+        shell: pwsh
+        run: |
+          $yasm = Get-ChildItem "$env:ANDROID_HOME\ndk\*\prebuilt\windows-x86_64\bin\yasm.exe" | Select-Object -Last 1
+          if (-not $yasm) { throw "no yasm on this machine" }
+          "YASM=$($yasm.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "NASM=$env:GITHUB_WORKSPACE\xp\nasm.cmd" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       # Off to keep releases fast (run `cargo test --release` locally). Turn back on if bugs
       # start slipping through.
@@ -42,6 +53,13 @@ jobs:
       - name: Build 32-bit
         working-directory: native
         run: cargo build --release --target i686-pc-windows-msvc
+
+      - name: Check the fast video code is in
+        shell: bash
+        run: |
+          if grep -rq "not using any assembly" native/target --include=stdout --include=output; then
+            echo "openh264 was built without its assembly"; exit 1
+          fi
 
       - name: Collect exe
         shell: pwsh

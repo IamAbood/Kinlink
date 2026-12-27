@@ -67,6 +67,9 @@ pub enum Msg {
     /// Host -> guests: a game took the mouse (cursor hidden and held in place), so guests
     /// should send relative moves instead of positions.
     MouseCaptured(bool),
+    /// Guest -> host: these packets of a video frame got lost, send them again (none listed = the
+    /// whole frame). Host -> guest (contents ignored): this host can do that.
+    Resend { frame: u32, idx: Vec<u16> },
 }
 
 /// Splits text into pieces that fit in one datagram.

@@ -5,6 +5,15 @@ use openh264::encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, 
 use openh264::formats::{BgraSliceU8, YUVBuffer, YUVSource};
 use openh264::OpenH264API;
 
+/// Runs this thread ahead of normal ones, so a game using every core doesn't make the stream stutter.
+pub fn hurry() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
 pub trait VideoEncoder: Send {
     /// Encodes one BGRA frame (tightly packed, even dimensions) to an Annex-B bitstream.
     /// Returns (data, is_keyframe); empty data means the encoder skipped the frame.
@@ -82,15 +91,60 @@ pub struct Frame {
     pub v: Vec<u8>,
 }
 
-pub struct VideoDecoder(Decoder);
+pub struct VideoDecoder {
+    soft: Decoder,
+    #[cfg(windows)]
+    hw: Option<crate::mf::HwDecoder>,
+    #[cfg(windows)]
+    misses: u32,
+}
 
 impl VideoDecoder {
+    /// Decodes on the graphics card where that works, else on the processor.
     pub fn new() -> Result<Self> {
-        Ok(Self(Decoder::new().map_err(|e| anyhow!("decoder: {e}"))?))
+        #[allow(unused_mut)]
+        let mut d = Self::software()?;
+        #[cfg(windows)]
+        match crate::mf::HwDecoder::new() {
+            Ok(h) => d.hw = Some(h),
+            Err(e) => crate::plog!("video: decoding on the processor ({e:#})"),
+        }
+        Ok(d)
     }
 
+    pub fn software() -> Result<Self> {
+        Ok(Self {
+            soft: Decoder::new().map_err(|e| anyhow!("decoder: {e}"))?,
+            #[cfg(windows)]
+            hw: None,
+            #[cfg(windows)]
+            misses: 0,
+        })
+    }
+
+    /// Err = the picture is broken until the next keyframe.
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<Frame>> {
-        let Some(yuv) = self.0.decode(data).map_err(|e| anyhow!("decode: {e}"))? else { return Ok(None) };
+        #[cfg(windows)]
+        if let Some(h) = self.hw.as_mut() {
+            // Every frame must come out at once; a decoder that holds frames back or fails is
+            // replaced by the software one (which then needs a keyframe).
+            let why = match h.decode(data) {
+                Ok(Some(f)) => {
+                    self.misses = 0;
+                    return Ok(Some(f));
+                }
+                Ok(None) if self.misses < 3 => {
+                    self.misses += 1;
+                    return Ok(None);
+                }
+                Ok(None) => anyhow!("it holds frames back"),
+                Err(e) => e,
+            };
+            crate::plog!("video: GPU decoder gave up, using the processor: {why:#}");
+            self.hw = None;
+            return Err(why);
+        }
+        let Some(yuv) = self.soft.decode(data).map_err(|e| anyhow!("decode: {e}"))? else { return Ok(None) };
         let (w, h) = yuv.dimensions();
         let (sy, su, sv) = yuv.strides();
         let plane = |src: &[u8], stride: usize, pw: usize, ph: usize| {

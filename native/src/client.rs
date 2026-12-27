@@ -91,6 +91,8 @@ struct Shared {
     notices: Mutex<Vec<String>>,
     stats: Mutex<Stats>,
     lost: AtomicU32,
+    /// Quarter seconds in which the connection was too full (the host slows down for these too).
+    congested: AtomicU32,
     last_pong: Mutex<Instant>,
     clip: Mutex<Clip>,
     audio: Mutex<Option<Arc<Mutex<crate::audio::PlayBuf>>>>,
@@ -180,6 +182,7 @@ impl Client {
             notices: Mutex::new(Vec::new()),
             stats: Mutex::new(Stats::default()),
             lost: AtomicU32::new(0),
+            congested: AtomicU32::new(0),
             last_pong: Mutex::new(Instant::now()),
             clip: Mutex::new(Clip::default()),
             audio: Mutex::new(None),
@@ -414,7 +417,7 @@ fn control_loop(sh: Arc<Shared>) {
             thread::sleep(Duration::from_millis(100));
             continue;
         }
-        sh.send(&Msg::Ping { t: now_us(), lost: sh.lost.load(SeqCst) });
+        sh.send(&Msg::Ping { t: now_us(), lost: sh.lost.load(SeqCst).wrapping_add(sh.congested.load(SeqCst)) });
         if sh.last_pong.lock().unwrap().elapsed() > Duration::from_secs(6) {
             sh.dropped.store(true, SeqCst);
             return sh.fail("Connection lost".into());
@@ -440,11 +443,147 @@ fn control_loop(sh: Arc<Shared>) {
 }
 
 struct Assembly {
+    /// Empty until the first packet of this frame shows up.
     parts: Vec<Option<Vec<u8>>>,
-    got: u16,
+    got: usize,
     key: bool,
     t: u64,
     first_seen: Instant,
+    last_packet: Instant,
+    asked: Option<Instant>,
+}
+
+impl Assembly {
+    fn new(now: Instant) -> Self {
+        Self { parts: Vec::new(), got: 0, key: false, t: 0, first_seen: now, last_packet: now, asked: None }
+    }
+    fn complete(&self) -> bool {
+        !self.parts.is_empty() && self.got == self.parts.len()
+    }
+}
+
+/// Puts video frames back together, in order, and works out which packets to ask for again.
+#[derive(Default)]
+struct Frames {
+    map: BTreeMap<u32, Assembly>,
+    last_done: Option<u32>,
+    /// The host sends lost packets again when asked (0.39+).
+    resend: bool,
+    packets: u32,
+    missing: u32,
+}
+
+impl Frames {
+    fn add(&mut self, now: Instant, frame: u32, idx: u16, count: u16, key: bool, t: u64, data: Vec<u8>) {
+        if self.last_done.is_some_and(|d| frame <= d) || idx >= count {
+            return;
+        }
+        let a = self.map.entry(frame).or_insert_with(|| Assembly::new(now));
+        if a.parts.is_empty() {
+            a.parts = vec![None; count as usize];
+            (a.key, a.t) = (key, t);
+        }
+        if a.parts.len() != count as usize || a.parts[idx as usize].is_some() {
+            return;
+        }
+        a.parts[idx as usize] = Some(data);
+        a.got += 1;
+        a.last_packet = now;
+        self.packets += 1;
+    }
+
+    /// The next frame to decode, and whether frames before it are missing.
+    fn next(&mut self) -> Option<(Assembly, bool)> {
+        let follows = self.last_done.map(|d| d.wrapping_add(1)).filter(|n| self.map.get(n).is_some_and(|a| a.complete()));
+        let id = follows
+            // A keyframe needs nothing before it.
+            .or_else(|| self.map.iter().rev().find(|(_, a)| a.key && a.complete()).map(|(k, _)| *k))
+            // Nobody will send the missing ones: go on without them.
+            .or_else(|| (!self.resend || self.last_done.is_none()).then(|| self.map.iter().find(|(_, a)| a.complete()).map(|(k, _)| *k))?)?;
+        let a = self.map.remove(&id)?;
+        self.map = self.map.split_off(&id);
+        let gap = self.last_done.is_some_and(|d| id != d.wrapping_add(1));
+        self.last_done = Some(id);
+        Some((a, gap))
+    }
+
+    /// Lost packets to ask for now: (frame, packet numbers; none = all of it).
+    fn wanted(&mut self, now: Instant, rtt: Duration, only_key: bool) -> Vec<(u32, Vec<u16>)> {
+        let Some((&newest, _)) = self.map.last_key_value() else { return Vec::new() };
+        if !self.resend {
+            return Vec::new();
+        }
+        if let (Some(d), false) = (self.last_done, only_key) {
+            for id in d.wrapping_add(1).max(newest.saturating_sub(60))..newest {
+                self.map.entry(id).or_insert_with(|| Assembly::new(now));
+            }
+        }
+        let again = (rtt * 5 / 4).max(Duration::from_millis(15));
+        let mut out = Vec::new();
+        for (&id, a) in &mut self.map {
+            let quiet = now.saturating_duration_since(a.last_packet);
+            // Give packets that merely arrive out of order a moment.
+            let late = quiet > Duration::from_millis(if id < newest { 2 } else { 10 });
+            if a.complete() || !late || (only_key && !a.key) || a.asked.is_some_and(|t| now.saturating_duration_since(t) < again) {
+                continue;
+            }
+            let idx: Vec<u16> = a.parts.iter().enumerate().filter(|(_, p)| p.is_none()).map(|(i, _)| i as u16).take(400).collect();
+            if a.asked.is_none() {
+                self.missing += idx.len().max(1) as u32;
+            }
+            a.asked = Some(now);
+            out.push((id, idx));
+        }
+        out
+    }
+
+    /// Gives up on frames that stay incomplete. True = a keyframe is needed.
+    fn expired(&mut self, now: Instant, rtt: Duration) -> bool {
+        let limit = if self.resend { (rtt * 3).clamp(Duration::from_millis(150), Duration::from_millis(600)) } else { Duration::from_millis(150) };
+        let old = |a: &Assembly| now.saturating_duration_since(a.first_seen) > limit;
+        if !self.map.values().any(old) {
+            return false;
+        }
+        // Keep a keyframe that is still on its way.
+        if let Some(k) = self.map.iter().find(|(_, a)| a.key && !old(a)).map(|(k, _)| *k) {
+            self.map = self.map.split_off(&k);
+            self.last_done = Some(k.wrapping_sub(1));
+        } else {
+            self.last_done = self.map.last_key_value().map(|(k, _)| *k).or(self.last_done);
+            self.map.clear();
+        }
+        true
+    }
+}
+
+/// Notices video piling up on the way: how much later frames arrive than the quickest ones of the
+/// last seconds. The two PCs' clocks differ, so only changes mean anything.
+struct Queueing {
+    best: [i64; 2],
+    since: Instant,
+    lowest: i64,
+    n: u32,
+}
+
+impl Queueing {
+    fn new(now: Instant) -> Self {
+        Self { best: [i64::MAX; 2], since: now, lowest: i64::MAX, n: 0 }
+    }
+    fn frame(&mut self, now: Instant, delay_us: i64) {
+        if now.saturating_duration_since(self.since) > Duration::from_secs(5) {
+            self.best = [i64::MAX, self.best[0]];
+            self.since = now;
+        }
+        self.best[0] = self.best[0].min(delay_us);
+        self.lowest = self.lowest.min(delay_us);
+        self.n += 1;
+    }
+    /// Asked every quarter second: were *all* frames since the last time held up (over 40 ms)?
+    fn piling_up(&mut self) -> bool {
+        let r = self.n >= 3 && self.lowest - self.best[0].min(self.best[1]) > 40_000;
+        (self.lowest, self.n) = (i64::MAX, 0);
+        r
+    }
 }
 
 fn recv_loop(sh: Arc<Shared>) {
@@ -453,8 +592,14 @@ fn recv_loop(sh: Arc<Shared>) {
         Ok(d) => d,
         Err(e) => return sh.fail(format!("{e:#}")),
     };
-    let mut frames: BTreeMap<u32, Assembly> = BTreeMap::new();
-    let mut last_done: Option<u32> = None;
+    crate::codec::hurry();
+    let mut frames = Frames::default();
+    let mut queueing = Queueing::new(Instant::now());
+    let mut last_look = Instant::now();
+    let mut rtt = Duration::from_millis(50);
+    let mut short_wait = false;
+    // PCLONE_LOSS=5 (tests): throw away 5% of the video packets.
+    let loss: f64 = std::env::var("PCLONE_LOSS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let mut need_key = true;
     let mut last_key_req = Instant::now() - Duration::from_secs(1);
     let mut _audio_stream: Option<cpal::Stream> = None;
@@ -491,13 +636,31 @@ fn recv_loop(sh: Arc<Shared>) {
             }
             _ => {}
         }
+        // Look again soon while a frame is incomplete (its last packets may be the lost ones).
+        if short_wait == frames.map.is_empty() {
+            short_wait = !short_wait;
+            let _ = sh.sock.set_read_timeout(Some(Duration::from_millis(if short_wait { 5 } else { 30 })));
+        }
         let res = sh.sock.recv_from(&mut buf);
-        // A frame stuck incomplete (lost packet, static screen): ask for a fresh keyframe.
-        if frames.values().next().is_some_and(|a| a.first_seen.elapsed() > Duration::from_millis(150)) {
-            frames.clear();
-            sh.lost.fetch_add(1, SeqCst);
+        let now = Instant::now();
+        for (frame, idx) in frames.wanted(now, rtt, need_key) {
+            sh.send(&Msg::Resend { frame, idx });
+        }
+        // Still incomplete after that: ask for a fresh keyframe.
+        if frames.expired(now, rtt) {
+            if !need_key {
+                sh.lost.fetch_add(1, SeqCst);
+            }
             need_key = true;
             request_key(&mut last_key_req);
+        }
+        if last_look.elapsed() > Duration::from_millis(250) {
+            last_look = now;
+            let lossy = frames.missing > 2 && frames.missing * 20 > frames.packets; // over 5%
+            (frames.missing, frames.packets) = (0, 0);
+            if queueing.piling_up() || lossy {
+                sh.congested.fetch_add(1, SeqCst);
+            }
         }
         let Ok((len, from)) = res else { continue };
         let pkt = &buf[..len];
@@ -541,8 +704,10 @@ fn recv_loop(sh: Arc<Shared>) {
             Msg::Pong { t } => {
                 *sh.last_pong.lock().unwrap() = Instant::now();
                 *sh.host.lock().unwrap() = Some(from); // follow NAT rebinding
-                sh.stats.lock().unwrap().rtt_ms = now_us().saturating_sub(t) as f64 / 1000.0;
+                rtt = Duration::from_micros(now_us().saturating_sub(t));
+                sh.stats.lock().unwrap().rtt_ms = rtt.as_secs_f64() * 1000.0;
             }
+            Msg::Resend { .. } => frames.resend = true,
             Msg::Audio { pcm, .. } => {
                 if let Some(r) = recorder.as_mut() {
                     let _ = r.audio(&pcm);
@@ -608,75 +773,56 @@ fn recv_loop(sh: Arc<Shared>) {
             }
             Msg::ClipboardAck { seq } => sh.clip.lock().unwrap().on_ack(seq),
             Msg::Video { frame, idx, count, key, t, data } => {
-                if last_done.is_some_and(|d| frame <= d) || idx >= count {
+                if loss > 0.0 && rand::random::<f64>() * 100.0 < loss {
                     continue;
                 }
                 bytes += data.len();
-                let a = frames.entry(frame).or_insert_with(|| Assembly {
-                    parts: vec![None; count as usize],
-                    got: 0,
-                    key,
-                    t,
-                    first_seen: Instant::now(),
-                });
-                if a.parts.len() != count as usize || a.parts[idx as usize].is_some() {
-                    continue;
-                }
-                a.parts[idx as usize] = Some(data);
-                a.got += 1;
-                if a.got < count {
-                    continue;
-                }
-                // Frame complete. Anything older still pending is lost.
-                let a = frames.remove(&frame).unwrap();
-                let older: Vec<u32> = frames.range(..frame).map(|(k, _)| *k).collect();
-                let gap = last_done.is_some_and(|d| frame != d.wrapping_add(1)) || !older.is_empty();
-                for k in older {
-                    frames.remove(&k);
-                }
-                last_done = Some(frame);
-                if gap && !a.key {
-                    sh.lost.fetch_add(1, SeqCst);
-                    need_key = true;
-                }
-                if a.key {
-                    need_key = false;
-                }
-                if need_key {
-                    request_key(&mut last_key_req);
-                    continue;
-                }
-                let data: Vec<u8> = a.parts.into_iter().flatten().flatten().collect();
-                let t0 = Instant::now();
-                match decoder.decode(&data) {
-                    Ok(Some(f)) => {
-                        if recorder.as_ref().is_some_and(|r| r.size != (f.w, f.h)) {
-                            finish(recorder.take().unwrap(), " (resolution changed)");
-                        }
-                        if want_rec && a.key && recorder.is_none() {
-                            match crate::rec::Recorder::start(&data, f.w, f.h, audio_rate_seen) {
-                                Ok(r) => {
-                                    recorder = Some(r);
-                                    sh.recording.store(true, SeqCst);
-                                }
-                                Err(e) => sh.notices.lock().unwrap().push(format!("Recording failed: {e:#}")),
-                            }
-                            want_rec = false;
-                        } else if let Some(r) = recorder.as_mut() {
-                            let _ = r.video(&data, a.key);
-                        }
-                        let f = Arc::new(f);
-                        *sh.last.lock().unwrap() = Some(f.clone());
-                        dec_time += t0.elapsed().as_secs_f64() * 1000.0;
-                        e2e += now_us().saturating_sub(a.t) as f64 / 1000.0;
-                        n += 1;
-                        *sh.frame.lock().unwrap() = Some(f);
-                        (sh.wake)();
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
+                frames.add(now, frame, idx, count, key, t, data);
+                while let Some((a, gap)) = frames.next() {
+                    queueing.frame(now, now_us() as i64 - a.t as i64);
+                    if gap && !a.key {
+                        sh.lost.fetch_add(1, SeqCst);
                         need_key = true;
+                    }
+                    if a.key {
+                        need_key = false;
+                    }
+                    if need_key {
                         request_key(&mut last_key_req);
+                        continue;
+                    }
+                    let data = a.parts.into_iter().flatten().collect::<Vec<_>>().concat();
+                    let t0 = Instant::now();
+                    match decoder.decode(&data) {
+                        Ok(Some(f)) => {
+                            if recorder.as_ref().is_some_and(|r| r.size != (f.w, f.h)) {
+                                finish(recorder.take().unwrap(), " (resolution changed)");
+                            }
+                            if want_rec && a.key && recorder.is_none() {
+                                match crate::rec::Recorder::start(&data, f.w, f.h, audio_rate_seen) {
+                                    Ok(r) => {
+                                        recorder = Some(r);
+                                        sh.recording.store(true, SeqCst);
+                                    }
+                                    Err(e) => sh.notices.lock().unwrap().push(format!("Recording failed: {e:#}")),
+                                }
+                                want_rec = false;
+                            } else if let Some(r) = recorder.as_mut() {
+                                let _ = r.video(&data, a.key);
+                            }
+                            let f = Arc::new(f);
+                            *sh.last.lock().unwrap() = Some(f.clone());
+                            dec_time += t0.elapsed().as_secs_f64() * 1000.0;
+                            e2e += now_us().saturating_sub(a.t) as f64 / 1000.0;
+                            n += 1;
+                            *sh.frame.lock().unwrap() = Some(f);
+                            (sh.wake)();
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            need_key = true;
+                            request_key(&mut last_key_req);
+                        }
                     }
                 }
             }
@@ -860,6 +1006,71 @@ fn gamepad_loop(sh: Arc<Shared>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    fn put(f: &mut Frames, now: Instant, id: u32, idx: u16, key: bool) {
+        f.add(now, id, idx, 2, key, 0, vec![id as u8, idx as u8]);
+    }
+
+    #[test]
+    fn lost_packets_are_asked_for_and_order_is_kept() {
+        let (t0, rtt) = (Instant::now(), Duration::from_millis(40));
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut f = Frames { resend: true, ..Default::default() };
+        put(&mut f, t0, 1, 0, true);
+        put(&mut f, t0, 1, 1, true);
+        assert!(f.next().is_some_and(|(a, gap)| a.key && !gap));
+        // Frame 2 loses a packet, frame 3 vanishes, frame 4 is whole.
+        put(&mut f, ms(16), 2, 0, false);
+        put(&mut f, ms(48), 4, 0, false);
+        put(&mut f, ms(48), 4, 1, false);
+        assert!(f.next().is_none(), "must wait for 2 and 3");
+        assert_eq!(f.wanted(ms(48), rtt, false), [(2, vec![1])]);
+        assert_eq!(f.wanted(ms(52), rtt, false), [(3, vec![])]); // noticed a moment later
+        assert!(f.wanted(ms(60), rtt, false).is_empty(), "don't ask twice within a round trip");
+        assert!(!f.expired(ms(90), rtt));
+        put(&mut f, ms(90), 2, 1, false);
+        assert!(f.next().is_some_and(|(_, gap)| !gap));
+        assert!(f.next().is_none());
+        put(&mut f, ms(95), 3, 0, false);
+        put(&mut f, ms(95), 3, 1, false);
+        assert!(f.next().is_some_and(|(_, gap)| !gap));
+        assert!(f.next().is_some_and(|(_, gap)| !gap));
+        // Nothing helps: give up, start again from a keyframe.
+        put(&mut f, ms(100), 6, 0, false);
+        assert!(f.expired(ms(400), rtt));
+        put(&mut f, ms(410), 8, 0, true);
+        put(&mut f, ms(410), 8, 1, true);
+        assert!(f.next().is_some_and(|(a, _)| a.key));
+    }
+
+    #[test]
+    fn older_hosts_skip_ahead_as_before() {
+        let t0 = Instant::now();
+        let mut f = Frames::default();
+        put(&mut f, t0, 1, 0, true);
+        put(&mut f, t0, 1, 1, true);
+        f.next().unwrap();
+        put(&mut f, t0, 2, 0, false);
+        put(&mut f, t0, 3, 0, false);
+        put(&mut f, t0, 3, 1, false);
+        assert!(f.wanted(t0 + Duration::from_millis(50), Duration::ZERO, false).is_empty());
+        assert!(f.next().is_some_and(|(_, gap)| gap));
+        assert!(f.map.is_empty());
+    }
+
+    #[test]
+    fn queueing_needs_every_frame_late() {
+        let now = Instant::now();
+        let mut q = Queueing::new(now);
+        let mut round = |d: [i64; 4]| {
+            d.iter().for_each(|d| q.frame(now, -9_000_000 + d * 1000));
+            q.piling_up()
+        };
+        assert!(!round([5, 6, 5, 7]));
+        assert!(!round([90, 6, 80, 7]), "a few late frames are only jitter");
+        assert!(round([60, 70, 80, 90]));
+    }
+
     #[test]
     fn remap_swaps_a_and_b() {
         assert_eq!(super::remap(0x1001), 0x1001); // unchanged by default

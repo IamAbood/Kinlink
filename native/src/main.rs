@@ -91,6 +91,9 @@ fn main() {
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest(args.iter().any(|a| a == "--software")));
     }
+    if args.iter().any(|a| a == "--perftest") {
+        std::process::exit(perftest(args.iter().any(|a| a == "--software")));
+    }
     if args.iter().any(|a| a == "--codecs") {
         for line in mf::list_codecs() {
             println!("{line}");
@@ -948,5 +951,156 @@ fn alttabtest() -> i32 {
     println!("window stayed in front: {still}");
     let ok = got.iter().any(|k| k.scan == 0x0F && k.down) && still;
     println!("{}", if ok { "PASS" } else { "FAIL" });
+    if ok { 0 } else { 1 }
+}
+
+/// Speed of each video step at common sizes, then a real session on this PC (own port, no input
+/// rights, an animated window to have something moving). Shows what a change did to lag.
+fn perftest(software: bool) -> i32 {
+    use codec::VideoEncoder;
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    for (w, h) in [(1280usize, 720usize), (1920, 1080), (2560, 1440), (3840, 2160)] {
+        // Text-like detail that scrolls, with some noise: worse than a desktop, easier than a game.
+        let base: Vec<u8> = (0..w * (h + 256)).flat_map(|p| {
+            let (x, y) = (p % w, p / w);
+            let v = if (x / 3 + (y / 5) * 7) % 11 < 4 { 30 } else { 220 };
+            [v, (x * 255 / w) as u8, ((x * y) >> 5) as u8 / 4 + v / 2, 255]
+        }).collect();
+        let mut enc: Box<dyn VideoEncoder> = codec::new_encoder(w, h, 60, 20_000_000, true).unwrap();
+        let mut dec = codec::VideoDecoder::software().unwrap();
+        let mut hw = mf::HwDecoder::new().inspect_err(|e| println!("GPU decoder: {e:#}")).ok();
+        let (mut thw, mut nhw, mut worst) = (0f64, 0, 0f64);
+        let mut nv = vec![0u8; w * h * 3 / 2];
+        let (mut te, mut tn, mut td, mut n, mut size) = (0f64, 0f64, 0f64, 0, 0);
+        for i in 0..90usize {
+            let off = (i * 4 % 256) * w * 4;
+            let src = &base[off..off + w * h * 4];
+            let t = Instant::now();
+            mf::bgra_to_nv12(src, w, h, &mut nv);
+            tn += t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let (data, _) = enc.encode(src, i == 0).unwrap();
+            te += t.elapsed().as_secs_f64();
+            size += data.len();
+            let t = Instant::now();
+            let sf = if data.is_empty() { None } else { dec.decode(&data).unwrap() };
+            n += sf.is_some() as u32;
+            td += t.elapsed().as_secs_f64();
+            if let Some(d) = hw.as_mut() {
+                let t = Instant::now();
+                let hf = d.decode(&data).unwrap();
+                thw += t.elapsed().as_secs_f64();
+                if let (Some(a), Some(b)) = (&sf, &hf) {
+                    nhw += 1;
+                    assert_eq!((a.w, a.h), (b.w, b.h));
+                    let mad = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
+                    worst = worst.max(mad(&a.y, &b.y)).max(mad(&a.u, &b.u)).max(mad(&a.v, &b.v));
+                }
+            }
+        }
+        let ms = |t: f64| t * 1000.0 / 90.0;
+        println!("  GPU decode {:.2} ms, {nhw}/90 frames, differs from openh264 by {worst:.3}", ms(thw));
+        println!("{w}x{h}: to-nv12 {:.2} ms, encode (with it) {:.2} ms, decode {:.2} ms, {n}/90 frames, {} KB/frame", ms(tn), ms(te), ms(td), size / 90 / 1024);
+    }
+    let src = vec![100u8; 1920 * 1080 * 4];
+    let mut out = Vec::new();
+    let t = Instant::now();
+    for _ in 0..30 {
+        scale::bilinear(&src, 1920, 1080, &mut out, 1280, 720);
+    }
+    println!("scale 1080p to 720p: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 30.0);
+
+    // A sudden new picture at a low bitrate, then nothing changes: how sharp does it get?
+    {
+        let (w, h) = (1920usize, 1080usize);
+        let page = |seed: usize| -> Vec<u8> { (0..w * h).flat_map(|p| { let v = if ((p % w) / 3 * 7 + (p / w) / 5 * 13 + seed * (p % 97)) % 11 < 4 { 30 } else { 220 }; [v, v, v, 255] }).collect() };
+        let mut enc = codec::new_encoder(w, h, 60, 5_000_000, true).unwrap();
+        let mut dec = codec::VideoDecoder::software().unwrap();
+        let (a, b) = (page(0), page(1));
+        let mut nv = vec![0u8; w * h * 3 / 2];
+        mf::bgra_to_nv12(&b, w, h, &mut nv);
+        let mut line = String::new();
+        for i in 0..46 {
+            let (data, key) = enc.encode(if i < 30 { &a } else { &b }, i == 0).unwrap();
+            if let Some(f) = dec.decode(&data).unwrap() {
+                let err = f.y.iter().zip(&nv).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / (w * h) as f64;
+                if key || i >= 30 && (i - 30) % 5 == 0 {
+                    line += &format!(" [{i}] {} KB{}", data.len() / 1024, if i >= 30 { format!(" error {err:.2}") } else { " (keyframe)".into() });
+                }
+            }
+        }
+        println!("still picture at 5 Mbps:{line}");
+    }
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = stop.clone();
+    let anim = std::thread::spawn(move || unsafe {
+        let _ = windows::Win32::Media::timeBeginPeriod(1);
+        let win = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, windows::core::w!("STATIC"), windows::core::w!("perftest"), WS_POPUP | WS_VISIBLE, 40, 40, 700, 500, None, None, None, None).unwrap();
+        let mut i = 0u32;
+        while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&m);
+            }
+            let dc = GetDC(Some(win));
+            for k in 0..70i32 {
+                let c = CreateSolidBrush(COLORREF((i.wrapping_mul(7) + k as u32 * 40503) & 0xFFFFFF));
+                FillRect(dc, &RECT { left: k * 10, top: 0, right: k * 10 + 10, bottom: 500 }, c);
+                let _ = DeleteObject(c.into());
+            }
+            ReleaseDC(Some(win), dc);
+            i += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = DestroyWindow(win);
+    });
+    let cfg = host::HostConfig { name: "host".into(), port: 47899, max_mbps: 20, fps: 60, hardware: !software, upnp: false, record: false, muted_apps: Vec::new() };
+    let h = host::Host::start(cfg).unwrap();
+    let (ce, he) = (crypto::Ephemeral::new(), crypto::Ephemeral::new());
+    h.handle().prepare(he.cipher(&ce.public, 1, false), host::Perms::default(), "guest#0001".into());
+    let port = h.handle().port();
+    let g = client::Client::start(std::net::UdpSocket::bind("0.0.0.0:0").unwrap(), vec![format!("127.0.0.1:{port}").parse().unwrap()], ce.cipher(&he.public, 1, true), "host".into(), || {});
+    let (mut e2e, mut fps, mut n) = (0.0, 0.0, 0);
+    for i in 0..10 {
+        std::thread::sleep(Duration::from_secs(1));
+        let s = g.stats();
+        println!("session: {:.0} fps, {:.1} Mbps, decode {:.1} ms, capture to decoded {:.1} ms, lost {} | host {}", s.fps, s.mbps, s.decode_ms, s.e2e_ms, s.lost, h.status().stats);
+        if i >= 3 {
+            (e2e, fps, n) = (e2e + s.e2e_ms, fps + s.fps, n + 1);
+        }
+    }
+    println!("average: {:.1} fps, {:.1} ms capture to decoded", fps / n as f64, e2e / n as f64);
+    // Switching mid-session must keep the picture coming, in the right size.
+    let mut ok = fps / n as f64 > 50.0;
+    let mut check = |what: &str, height: Option<usize>| {
+        std::thread::sleep(Duration::from_millis(1200));
+        g.take_frame();
+        let (from, mut got, mut size) = (Instant::now(), 0, (0, 0));
+        while from.elapsed() < Duration::from_secs(1) {
+            if let Some(f) = g.take_frame() {
+                (got, size) = (got + 1, (f.w, f.h));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let good = got > 20 && height.is_none_or(|h| h == size.1);
+        println!("{what}: {got} frames in 1 s, {}x{} {}", size.0, size.1, if good { "ok" } else { "FAIL" });
+        ok &= good;
+    };
+    g.set_quality(720, 10);
+    check("720p", Some(720));
+    g.select_monitor(proto::ALL_SCREENS);
+    check("all screens", Some(720));
+    g.set_quality(0, 35);
+    check("all screens, native", None);
+    g.select_monitor(0);
+    check("first screen, native", None);
+    g.set_sharp(true);
+    check("sharp text", None);
+    println!("{}", if ok { "PASS" } else { "FAIL" });
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = anim.join();
     if ok { 0 } else { 1 }
 }

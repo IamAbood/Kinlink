@@ -74,6 +74,8 @@ pub struct Capturer {
     dup: IDXGIOutputDuplication,
     _output: IDXGIOutput1, // must outlive the duplication
     staging: Option<ID3D11Texture2D>,
+    /// The newest desktop image, still on the GPU.
+    latest: Option<ID3D11Texture2D>,
     pub width: usize,
     pub height: usize,
     cursor: Cursor,
@@ -102,6 +104,8 @@ impl Capturer {
             )
             .context("D3D11CreateDevice")?;
             let device = device.context("no device")?;
+            // Get our turn even when a game keeps the GPU full (best effort).
+            let _ = device.cast::<IDXGIDevice>().and_then(|d| d.SetGPUThreadPriority(7));
             let dup = output.DuplicateOutput(&device).context("DuplicateOutput (another app may be using it, or this is a secure desktop)")?;
             let desc = dup.GetDesc();
             let (w, h) = (desc.ModeDesc.Width as usize, desc.ModeDesc.Height as usize);
@@ -112,6 +116,7 @@ impl Capturer {
                 dup,
                 _output: output,
                 staging: None,
+                latest: None,
                 width: w,
                 height: h,
                 cursor: Cursor::default(),
@@ -122,6 +127,15 @@ impl Capturer {
     /// Waits up to `timeout_ms` for a change. `out` receives the desktop image (no cursor: the
     /// client draws it) only when the image changed. Err = duplication lost; recreate the Capturer.
     pub fn next_frame(&mut self, timeout_ms: u32, out: &mut Vec<u8>) -> Result<Change> {
+        let ch = self.grab(timeout_ms)?;
+        if ch.image {
+            self.read(out)?;
+        }
+        Ok(ch)
+    }
+
+    /// Like `next_frame`, but the image stays on the GPU: see `texture` and `read`.
+    pub fn grab(&mut self, timeout_ms: u32) -> Result<Change> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
@@ -130,13 +144,13 @@ impl Capturer {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Change::default()),
                 Err(e) => bail!("capture lost: {e}"),
             }
-            let result = self.process(&info, res, out);
+            let result = self.process(&info, res);
             let _ = self.dup.ReleaseFrame();
             result
         }
     }
 
-    unsafe fn process(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>, out: &mut Vec<u8>) -> Result<Change> {
+    unsafe fn process(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>) -> Result<Change> {
         let mut ch = Change::default();
         if info.LastMouseUpdateTime != 0 {
             let p = info.PointerPosition;
@@ -155,7 +169,10 @@ impl Capturer {
         if info.LastPresentTime != 0 {
             if let Some(res) = res {
                 let tex: ID3D11Texture2D = res.cast()?;
-                self.copy_image(&tex, out)?;
+                if self.latest.is_none() {
+                    self.latest = Some(self.new_texture(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)?);
+                }
+                self.ctx.CopyResource(self.latest.as_ref().unwrap(), &tex);
                 ch.image = true;
             }
         }
@@ -231,35 +248,51 @@ impl Capturer {
         Some(CursorImage { w: w as u16, h: h as u16, hx: si.HotSpot.x.max(0) as u16, hy: si.HotSpot.y.max(0) as u16, rgba })
     }
 
-    unsafe fn copy_image(&mut self, tex: &ID3D11Texture2D, out: &mut Vec<u8>) -> Result<()> {
-        if self.staging.is_none() {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.width as u32,
-                Height: self.height as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut t = None;
-            self.device.CreateTexture2D(&desc, None, Some(&mut t))?;
-            self.staging = t;
+    unsafe fn new_texture(&self, usage: D3D11_USAGE, bind: u32, cpu: u32) -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: self.width as u32,
+            Height: self.height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let mut t = None;
+        self.device.CreateTexture2D(&desc, None, Some(&mut t))?;
+        t.context("no texture")
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    /// The newest image (None until the first one).
+    pub fn texture(&self) -> Option<&ID3D11Texture2D> {
+        self.latest.as_ref()
+    }
+
+    /// Copies the newest image to memory (BGRA).
+    pub fn read(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        unsafe {
+            if self.staging.is_none() {
+                self.staging = Some(self.new_texture(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?);
+            }
+            let (staging, latest) = (self.staging.as_ref().unwrap(), self.latest.as_ref().context("no image yet")?);
+            self.ctx.CopyResource(staging, latest);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let row = self.width * 4;
+            out.resize(row * self.height, 0);
+            for y in 0..self.height {
+                let src = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row);
+                out[y * row..(y + 1) * row].copy_from_slice(src);
+            }
+            self.ctx.Unmap(staging, 0);
         }
-        let staging = self.staging.as_ref().unwrap();
-        self.ctx.CopyResource(staging, tex);
-        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        self.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-        let row = self.width * 4;
-        out.resize(row * self.height, 0);
-        for y in 0..self.height {
-            let src = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row);
-            out[y * row..(y + 1) * row].copy_from_slice(src);
-        }
-        self.ctx.Unmap(staging, 0);
         Ok(())
     }
 }
