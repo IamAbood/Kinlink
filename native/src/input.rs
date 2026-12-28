@@ -60,6 +60,8 @@ pub struct Injector {
     /// Lock-screen helper (SYSTEM): when connected, mouse/keyboard go through it so they also
     /// reach elevated windows, UAC prompts and the lock screen.
     pub helper: Option<std::sync::Arc<std::sync::Mutex<Option<crate::syshelper::Link>>>>,
+    /// Counts guests' mouse moves (host.rs: a cursor that stays hidden while it's moved is a game's).
+    pub moves: u32,
 }
 
 impl Default for Injector {
@@ -74,6 +76,7 @@ impl Default for Injector {
             no_pads: HashSet::new(),
             dry: std::env::var_os("PCLONE_DRY_INPUT").is_some(),
             helper: None,
+            moves: 0,
         }
     }
 }
@@ -178,6 +181,9 @@ impl Injector {
     pub fn apply(&mut self, g: Guest, i: Input) {
         if self.dry && !matches!(i, Input::Pad { .. }) {
             crate::plog!("INPUT g{} {i:?}", g % 1000);
+        }
+        if matches!(i, Input::MouseAbs { .. } | Input::MouseRel { .. }) {
+            self.moves = self.moves.wrapping_add(1);
         }
         match i {
             Input::MouseAbs { x, y } => unsafe {

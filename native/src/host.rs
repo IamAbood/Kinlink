@@ -955,6 +955,7 @@ fn video_loop(sh: Arc<Shared>) {
     let mut lock_log = (0u32, 0u32, 0u32, String::new(), Instant::now());
     let mut helper_missing = false;
     let (mut captured, mut last_captured_check) = (false, Instant::now());
+    let mut game_mouse = GameMouse::default();
 
     while !sh.stop.load(SeqCst) {
         let targets: Vec<(SocketAddr, usize, Arc<Cipher>, bool)> = sh.sessions.lock().unwrap().iter().map(|s| (s.addr, s.sock, s.cipher.clone(), s.spare)).collect();
@@ -1032,7 +1033,13 @@ fn video_loop(sh: Arc<Shared>) {
         }
         if last_captured_check.elapsed() > Duration::from_millis(250) || sh.keyframe.load(SeqCst) {
             last_captured_check = Instant::now();
-            let now = !secure && sh.window.load(SeqCst) == 0 && game_has_mouse();
+            let now = if secure || sh.window.load(SeqCst) != 0 {
+                game_mouse = GameMouse::default();
+                false
+            } else {
+                let moves = sh.injector.lock().unwrap().moves;
+                game_mouse.update(cursor_now(), moves, last_captured_check)
+            };
             if now != captured || sh.keyframe.load(SeqCst) {
                 if now != captured {
                     crate::plog!("host: a game {} the mouse", if now { "took" } else { "let go of" });
@@ -1514,26 +1521,111 @@ fn upnp(sh: Arc<Shared>) {
     let _ = gw.remove_port(igd_next::PortMappingProtocol::UDP, port);
 }
 
-/// A game has the mouse: the cursor is hidden and held inside a smaller area (games and
-/// Minecraft do both; a cursor hidden only while typing isn't held anywhere).
-fn game_has_mouse() -> bool {
+/// What the cursor looks like right now.
+#[derive(Clone, Copy, Default)]
+struct CursorNow {
+    hidden: bool,
+    /// Kept inside an area smaller than the desktop.
+    held: bool,
+    /// The window in front fills its whole screen.
+    full: bool,
+}
+
+/// Decides whether a game has the mouse. Games hide the cursor and hold it in their window (a
+/// cursor hidden only while typing isn't held). A fullscreen game on a PC with one screen holds
+/// it to the whole desktop, which looks like not holding it: there, the sign is that the cursor
+/// stays hidden while a guest moves the mouse (video players and browsers show it again).
+#[derive(Default)]
+struct GameMouse {
+    on: bool,
+    moves: u32,
+    /// Since when a guest has been moving a cursor that stays hidden.
+    moving: Option<Instant>,
+}
+
+impl GameMouse {
+    fn update(&mut self, c: CursorNow, moves: u32, now: Instant) -> bool {
+        let moved = moves != self.moves;
+        self.moves = moves;
+        self.moving = if c.hidden && c.full && moved { self.moving.or(Some(now)) } else { None };
+        let ignored = self.moving.is_some_and(|t| now - t >= Duration::from_millis(400));
+        self.on = c.hidden && (c.held || c.full && (self.on || ignored));
+        self.on
+    }
+}
+
+fn cursor_now() -> CursorNow {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetCursorInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN};
     unsafe {
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
         let mut clip = RECT::default();
-        if GetCursorInfo(&mut ci).is_err() || GetClipCursor(&mut clip).is_err() {
+        if GetCursorInfo(&mut ci).is_err() || GetClipCursor(&mut clip).is_err() || ci.flags.0 & CURSOR_SHOWING.0 != 0 {
+            return CursorNow::default();
+        }
+        let held = clip.right - clip.left < GetSystemMetrics(SM_CXVIRTUALSCREEN) || clip.bottom - clip.top < GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        CursorNow { hidden: true, held, full: fullscreen_in_front() }
+    }
+}
+
+/// An app (not the desktop itself) fills the screen it's on. Never on a PC without a mouse:
+/// Windows hides the cursor there all the time, so a hidden one says nothing.
+fn fullscreen_in_front() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_MOUSEPRESENT};
+    unsafe {
+        let w = GetForegroundWindow();
+        if w.is_invalid() || GetSystemMetrics(SM_MOUSEPRESENT) == 0 {
             return false;
         }
-        let hidden = ci.flags.0 & CURSOR_SHOWING.0 == 0;
-        let held = clip.right - clip.left < GetSystemMetrics(SM_CXVIRTUALSCREEN) || clip.bottom - clip.top < GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        hidden && held
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(w, &mut class) as usize;
+        if matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW") {
+            return false;
+        }
+        let mut r = RECT::default();
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetWindowRect(w, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_mouse_in_fullscreen() {
+        let t0 = Instant::now();
+        let at = |i: u64| t0 + Duration::from_millis(250 * i);
+        let c = |hidden, held, full| CursorNow { hidden, held, full };
+        // Fullscreen game: locks once the cursor stays hidden while moved, and stays locked at rest.
+        let mut g = GameMouse::default();
+        assert!(!g.update(c(true, false, true), 0, at(0)));
+        assert!(!g.update(c(true, false, true), 5, at(1)));
+        assert!(!g.update(c(true, false, true), 9, at(2)));
+        assert!(g.update(c(true, false, true), 14, at(3)));
+        assert!(g.update(c(true, false, true), 14, at(4)));
+        // Its menu shows the cursor: free again.
+        assert!(!g.update(c(false, false, true), 20, at(5)));
+        // Fullscreen video: hidden at rest, shown when moved.
+        let mut g = GameMouse::default();
+        for i in 0..10 {
+            assert!(!g.update(c(true, false, true), 0, at(i)));
+        }
+        assert!(!g.update(c(true, false, true), 1, at(10)));
+        assert!(!g.update(c(false, false, true), 9, at(11)));
+        // Typing in a normal window: never. A windowed game: at once, without moving.
+        let mut g = GameMouse::default();
+        for i in 0..10 {
+            assert!(!g.update(c(true, false, false), i as u32, at(i)));
+        }
+        assert!(g.update(c(true, true, false), 9, at(10)));
+    }
 
     #[test]
     fn slots_keep_the_rate() {
