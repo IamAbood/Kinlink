@@ -42,6 +42,8 @@ mod voice;
 mod mic;
 mod gamepad;
 mod scan;
+mod screens;
+mod shots;
 
 mod app;
 

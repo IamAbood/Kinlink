@@ -93,6 +93,31 @@ pub struct App {
     /// The QR scanner while it runs (Friends → Scan), and its preview texture.
     scan: Option<crate::scan::Scanner>,
     scan_tex: Option<egui::TextureHandle>,
+    /// The last picture of each PC, on the home screen.
+    shots: crate::screens::Shots,
+    last_frame: Option<Arc<crate::codec::Frame>>,
+    /// The session's button bar is showing.
+    bar: bool,
+    panel: Option<Panel>,
+}
+
+/// What the home screen's round buttons opened.
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Add,
+    Settings,
+}
+
+fn new_ctx() -> egui::Context {
+    let ctx = egui::Context::default();
+    crate::theme::apply(&ctx);
+    ctx.global_style_mut(|s| {
+        s.spacing.button_padding = egui::vec2(14.0, 10.0);
+        s.spacing.interact_size.y = 44.0; // finger-sized
+        s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+        s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
+    });
+    ctx
 }
 
 impl App {
@@ -100,7 +125,7 @@ impl App {
         let mut app = Self {
             android,
             proxy: Arc::new(Mutex::new(proxy)),
-            ctx: egui::Context::default(),
+            ctx: new_ctx(),
             egui_state: None,
             gfx: None,
             signal: None,
@@ -126,14 +151,11 @@ impl App {
             g: Gesture::default(),
             scan: None,
             scan_tex: None,
+            shots: crate::screens::Shots::new(),
+            last_frame: None,
+            bar: true,
+            panel: None,
         };
-        crate::theme::apply(&app.ctx);
-        app.ctx.global_style_mut(|s| {
-            s.spacing.button_padding = egui::vec2(14.0, 10.0);
-            s.spacing.interact_size.y = 44.0; // finger-sized
-            s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
-            s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
-        });
         if let Some(id) = Identity::load() {
             app.start_signal(id);
         }
@@ -151,7 +173,9 @@ impl App {
 
     fn start_signal(&mut self, id: Identity) {
         let store = crate::settings::data_dir().map(|d| d.join("friends.json"));
-        self.signal = Some(Signal::start(id, store, self.waker()));
+        let sig = Signal::start(id, store, self.waker());
+        self.shots.prune(&sig.friends());
+        self.signal = Some(sig);
     }
 
     fn redraw(&self) {
@@ -213,7 +237,15 @@ impl App {
         self.android.run_on_java_main_thread(Box::new(move || crate::mic::window_flags(activity, add, clear)));
     }
 
+    /// Keeps the PC's last picture for the home screen.
+    fn keep_picture(&mut self) {
+        if let (Some(f), Some(p)) = (self.last_frame.take(), &self.peer_pub) {
+            self.shots.keep(p, &f);
+        }
+    }
+
     fn disconnect(&mut self, why: Option<String>) {
+        self.keep_picture();
         self.reconnect = None;
         self.window_flags(false);
         self.zoom = 1.0;
@@ -445,6 +477,7 @@ impl App {
         if let (Some(c), Some(g)) = (&self.client, &mut self.gfx) {
             if let Some(f) = c.take_frame() {
                 g.upload(&f);
+                self.last_frame = Some(f);
             }
         }
         if let Some(c) = &self.client {
@@ -504,7 +537,7 @@ impl App {
 
     fn setup_ui(&mut self, root: &mut egui::Ui) {
         use crate::theme as t;
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t::BG()).inner_margin(egui::Margin::same(20))).show(root, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::BLACK).inner_margin(egui::Margin::same(20))).show(root, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(20.0);
                 ui.horizontal(|ui| language_switch(ui));
@@ -544,41 +577,83 @@ or have permission to use."), 11.5, t::MUTED());
     fn home_ui(&mut self, root: &mut egui::Ui) {
         use crate::theme::{self as t, Icon};
         let Some(sig) = self.signal.clone() else { return };
+        use crate::screens::{self, GREY};
         let mut connect: Option<(Pub, String)> = None;
+        let (mut to_top, mut scan) = (false, false);
         let mut cancel = false;
-        // Sideways: keep the column readable instead of stretching it across the screen.
-        let side = ((root.available_width() - 560.0) / 2.0).clamp(16.0, 120.0) as i8;
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t::BG()).inner_margin(egui::Margin::symmetric(side, 10))).show(root, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
+        const MAX_W: f32 = 900.0;
+        let side = ((root.available_width() - MAX_W) / 2.0).max(16.0) as i8;
+        let edge = |bottom| egui::Margin { left: side, right: side, top: 10, bottom };
+        egui::Panel::bottom("home_bar").resizable(false).show_separator_line(false).frame(egui::Frame::NONE.fill(egui::Color32::BLACK).inner_margin(edge(26))).show(root, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let text_w = (ui.available_width() - 3.0 * 58.0).max(80.0);
+                ui.allocate_ui_with_layout(egui::vec2(text_w, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(text_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_space(5.0);
+                    ui.label(RichText::new(if sig.online() { tr("Your ID") } else { tr("Connecting…") }).size(13.0).color(GREY));
+                    ui.add(egui::Label::new(RichText::new(sig.id()).font(egui::FontId::new(15.0, t::bold())).color(egui::Color32::WHITE)).truncate());
+                });
+                let mut open = |ui: &mut egui::Ui, icon, what| {
+                    if screens::round(ui, icon, self.panel == Some(what)) {
+                        self.panel = if self.panel == Some(what) { None } else { Some(what) };
+                        to_top = true;
+                    }
+                };
+                open(ui, Icon::Settings, Panel::Settings);
+                open(ui, Icon::Plus, Panel::Add);
+                if screens::round(ui, Icon::Qr, self.scan.is_some()) {
+                    to_top = true;
+                    scan = true;
+                }
+            });
+        });
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::BLACK).inner_margin(edge(0))).show(root, |ui| {
+            let mut area = egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            if to_top {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 12.0;
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-                    t::logo(ui.painter(), r, true);
-                    ui.label(RichText::new(tr("Kinlink")).font(egui::FontId::new(20.0, t::bold())));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| language_switch(ui));
-                });
-                t::card().fill(t::FIELD()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.spacing_mut().interact_size.y = 20.0; // text rows, not buttons
-                    ui.horizontal(|ui| {
-                        t::section(ui, &tr("Your ID"));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (text, color) = if sig.online() { (tr("Online"), t::MINT_SOFT()) } else { (tr("Connecting…"), t::MUTED()) };
-                            ui.label(RichText::new(text).size(12.0).color(color));
-                            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(r.center(), 4.0, color);
+                ui.add_space(26.0);
+                ui.label(RichText::new(tr("Your screens")).font(egui::FontId::new(27.0, t::bold())).color(egui::Color32::WHITE));
+                match self.panel {
+                    Some(Panel::Add) => {
+                        screens::panel().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(tr("Add a friend")).font(egui::FontId::new(16.0, t::bold())));
+                            ui.add(egui::TextEdit::singleline(&mut self.add_input).hint_text("name#1234-ABCDEF").desired_width(f32::INFINITY).margin(egui::vec2(12.0, 12.0)));
+                            let typed = !self.add_input.trim().is_empty();
+                            let full = egui::vec2(ui.available_width(), 46.0);
+                            if t::primary_min(ui, &tr("Add"), Some(Icon::Plus), typed, full).clicked() {
+                                let id = self.add_input.trim().to_string();
+                                self.message = Some(match sig.add_friend(&id) {
+                                    Ok(()) => tlf("Request sent to {}", &[&id]),
+                                    Err(e) => e,
+                                });
+                                self.add_input.clear();
+                                self.panel = None;
+                            }
                         });
-                    });
-                    ui.horizontal(|ui| {
-                        let id = sig.id();
-                        let (name, tag) = id.split_once('#').unwrap_or((&id, ""));
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.label(RichText::new(name).font(egui::FontId::new(18.0, t::bold())));
-                        ui.label(RichText::new(format!("#{tag}")).font(egui::FontId::new(18.0, t::bold())).color(t::ACCENT_SOFT()));
-                    });
-                });
+                    }
+                    Some(Panel::Settings) => {
+                        screens::panel().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| language_switch(ui));
+                            let mut on = self.shots.on();
+                            if t::switch(ui, &mut on, &tr("Keep each PC's last picture")) {
+                                self.shots.set_on(on);
+                            }
+                            t::para(ui, &tl("The pictures stay on this phone, but anyone using it can see them. Turning this off deletes them."), 13.0, GREY);
+                            t::para(ui, &tl("In a session: drag one finger to move the mouse, tap to click, two-finger tap to right-click, two fingers to scroll, hold then drag to drag."), 13.0, GREY);
+                            ui.label(RichText::new(concat!("Kinlink v", env!("CARGO_PKG_VERSION"))).size(12.0).color(GREY));
+                            ui.label(RichText::new(tr("Made by Abdulkareem Alsaou")).size(12.0).color(GREY));
+                        });
+                    }
+                    None => {}
+                }
                 let newer = self.update.lock().unwrap().clone();
                 if let Some(tag) = newer {
                     egui::Frame::NONE.fill(egui::Color32::from_rgb(0x10, 0x26, 0x1E)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1F, 0x4D, 0x3B))).corner_radius(12.0).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
@@ -610,7 +685,7 @@ or have permission to use."), 11.5, t::MUTED());
                     ui.colored_label(egui::Color32::from_rgb(0xFF, 0xC9, 0x8A), crate::rtl::show(m));
                 }
                 if let Some(o) = &self.outgoing {
-                    t::card().stroke(egui::Stroke::new(1.0, t::ACCENT_LINE())).show(ui, |ui| {
+                    screens::panel().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -660,7 +735,7 @@ or have permission to use."), 11.5, t::MUTED());
                     }
                 }
                 for (name, public) in sig.incoming() {
-                    egui::Frame::NONE.fill(t::ACCENT_BG()).stroke(egui::Stroke::new(1.0, t::ACCENT_LINE())).corner_radius(12.0).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                    screens::panel().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new(trf("{} wants to be friends", &[&name])).font(egui::FontId::new(14.0, t::bold())));
                         t::para(ui, &tlf("Safety code {}: must match on their screen", &[&sig.safety_code(&public)]), 12.0, t::SOFT());
@@ -690,64 +765,41 @@ or have permission to use."), 11.5, t::MUTED());
                 }
                 let mut friends = sig.friends();
                 friends.sort_by_key(|(f, on)| (!on, f.display().to_lowercase()));
-                t::section(ui, &trf("Friends · {} online", &[&friends.iter().filter(|(_, o)| *o).count().to_string()]));
                 if friends.is_empty() {
-                    t::para(ui, &tl("No friends yet. Add your PC's name#tag below, then accept the request on the PC."), 14.0, t::SOFT());
-                }
-                for (f, online) in friends {
-                    t::card().show(ui, |ui| {
+                    screens::panel().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            t::friend_avatar(ui, &f, Some(online), 42.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                // "name#tag" is too long for one line next to the button.
-                                let full = f.display();
-                                let (name, tag) = full.split_once('#').map(|(n, t)| (n, format!(" · #{t}"))).unwrap_or((&full, String::new()));
-                                ui.add_space(3.0);
-                                ui.label(RichText::new(crate::rtl::show(name)).font(egui::FontId::new(16.0, t::bold())));
-                                ui.label(RichText::new(format!("{}{tag}", if online { tr("Online") } else { tr("Offline") })).size(12.0).color(if online { t::MINT_SOFT() } else { t::MUTED() }));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let busy = self.outgoing.is_some();
-                                if online && t::primary_min(ui, &tr("Connect"), Some(Icon::Play), !busy, egui::vec2(0.0, 46.0)).clicked() {
-                                    connect = Some((f.public, f.id()));
-                                }
-                            });
-                        });
+                        t::para(ui, &tl("No PCs yet. Tap + and type your PC's name#tag, or tap the QR button to scan it. Then accept the request on the PC."), 15.0, GREY);
                     });
                 }
-                t::card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    t::section(ui, &tr("Add a friend"));
-                    ui.add(egui::TextEdit::singleline(&mut self.add_input).hint_text("name#1234-ABCDEF").desired_width(f32::INFINITY).margin(egui::vec2(12.0, 12.0)));
-                    ui.horizontal(|ui| {
-                        let half = egui::vec2((ui.available_width() - ui.spacing().item_spacing.x) / 2.0, 46.0);
-                        let typed = !self.add_input.trim().is_empty();
-                        if t::primary_min(ui, &tr("Add"), Some(Icon::Plus), typed, half).clicked() {
-                            self.message = Some(match sig.add_friend(self.add_input.trim()) {
-                                Ok(()) => tlf("Request sent to {}", &[self.add_input.trim()]),
-                                Err(e) => e,
-                            });
-                            self.add_input.clear();
-                        }
-                        if ui.add_enabled(self.scan.is_none(), egui::Button::new(tr("Scan")).min_size(half)).clicked() {
-                            if crate::mic::ensure_perm(&self.android, "android.permission.CAMERA") {
-                                self.message = None;
-                                self.scan = Some(crate::scan::start(self.waker()));
-                            } else {
-                                self.message = Some(tl("Allow the camera, then tap Scan again"));
+                // Sideways: next to each other.
+                let cols = if ui.available_width() > 560.0 { 3 } else { 1 };
+                let gap = 14.0;
+                let w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor();
+                let ready = self.outgoing.is_none();
+                for row in friends.chunks(cols) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (f, online) in row {
+                            if screens::card(ui, &mut self.shots, f, *online, ready, w) {
+                                connect = Some((f.public, f.id()));
                             }
                         }
                     });
-                });
-                t::para(ui, &tl("In a session: drag one finger to move the mouse, tap to click, two-finger tap to right-click, two fingers to scroll, hold then drag to drag."), 12.0, t::MUTED());
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(concat!("Kinlink v", env!("CARGO_PKG_VERSION"))).size(11.0).color(t::MUTED()));
-                    ui.label(RichText::new(tr("Made by Abdulkareem Alsaou")).size(11.0).color(t::MUTED()));
-                });
+                }
+                ui.add_space(8.0);
             });
         });
+        if scan && self.scan.take().is_some() {
+            self.scan_tex = None; // tapped again: stop scanning
+        } else if scan {
+            self.panel = None;
+            if crate::mic::ensure_perm(&self.android, "android.permission.CAMERA") {
+                self.message = None;
+                self.scan = Some(crate::scan::start(self.waker()));
+            } else {
+                self.message = Some(tl("Allow the camera, then tap Scan again"));
+            }
+        }
         if cancel {
             self.cancel_outgoing();
         }
@@ -805,7 +857,7 @@ or have permission to use."), 11.5, t::MUTED());
             }
         }
         if self.zoom > 1.01 && !self.pad_mode {
-            egui::Area::new(egui::Id::new("zoom_note")).anchor(egui::Align2::RIGHT_TOP, [-14.0, 30.0]).show(ctx, |ui| {
+            egui::Area::new(egui::Id::new("zoom_note")).anchor(egui::Align2::LEFT_TOP, [14.0, 30.0]).show(ctx, |ui| {
                 egui::Frame::NONE.fill(egui::Color32::from_black_alpha(150)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(format!("{:.1}×", self.zoom)).size(12.0).color(egui::Color32::WHITE)).extend());
                 });
@@ -829,41 +881,22 @@ or have permission to use."), 11.5, t::MUTED());
             _ => (0, 0),
         };
         if !self.menu {
-            // Quick buttons, in the black bar next to the picture: right side when the phone is
-            // sideways, top when it's upright.
-            let (align, off) = if wide { (egui::Align2::RIGHT_CENTER, [-14.0, 0.0]) } else { (egui::Align2::CENTER_TOP, [0.0, 40.0]) };
-            egui::Area::new(egui::Id::new("quick")).anchor(align, off).show(ctx, |ui| {
-                egui::Frame::NONE.fill(egui::Color32::from_rgba_unmultiplied(11, 16, 32, 200)).stroke(egui::Stroke::new(1.0, t::ACCENT_LINE())).corner_radius(16.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                    let dir = if wide { egui::Layout::top_down(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
-                    // Exact size: otherwise it keeps its old height after the phone is turned.
-                    let len = (1 + !self.pad_mode as usize + (monitors > 1) as usize) as f32;
-                    let size = if wide { egui::vec2(48.0, 46.0 * len) } else { egui::vec2(48.0 * len, 46.0) };
-                    ui.allocate_ui_with_layout(size, dir, |ui| {
-                        let mut quick = |icon: Icon, on: bool, label: &str| {
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(48.0, 46.0), egui::Sense::click());
-                            let color = if on { t::MINT() } else { t::ACCENT_SOFT() };
-                            let r = egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0));
-                            t::icon(ui.painter(), r, icon, color);
-                            if !label.is_empty() {
-                                ui.painter().text(r.min + egui::vec2(12.0, 10.0), egui::Align2::CENTER_CENTER, label, egui::FontId::new(10.0, t::bold()), color);
-                            }
-                            resp.clicked()
-                        };
-                        if quick(Icon::Menu, false, "") {
-                            act = Some("menu");
-                        }
-                        if !self.pad_mode && quick(Icon::Keyboard, self.keyboard, "") {
-                            act = Some("kb");
-                        }
-                        // One tap = the PC's next monitor.
-                        let n = if current == crate::proto::ALL_SCREENS { String::new() } else { (current as usize + 1).to_string() };
-                        if monitors > 1 && quick(Icon::Monitor, false, &n) {
-                            c.select_monitor(((current as usize + 1) % monitors) as u8);
-                        }
-                    });
-                });
-            });
+            use crate::screens::Bar;
+            let monitor = (monitors > 1).then(|| if current == crate::proto::ALL_SCREENS { String::new() } else { (current as usize + 1).to_string() });
+            let state = crate::screens::BarState { wide, open: self.bar, keyboard: self.keyboard, sound: !self.muted, mic: c.mic_on(), pad: self.pad_mode, monitor };
+            match crate::screens::bar(ctx, &state) {
+                Some(Bar::Show) => self.bar = true,
+                Some(Bar::Hide) => self.bar = false,
+                Some(Bar::Keyboard) => act = Some("kb"),
+                // One tap = the PC's next monitor.
+                Some(Bar::Monitor) => c.select_monitor(((current as usize + 1) % monitors) as u8),
+                Some(Bar::Sound) => act = Some("sound"),
+                Some(Bar::Mic) => act = Some("mic"),
+                Some(Bar::Pad) => act = Some("pad"),
+                Some(Bar::More) => act = Some("menu"),
+                Some(Bar::Leave) => act = Some("bye"),
+                None => {}
+            }
         } else {
             // The full menu: a panel on the right when sideways, a bottom sheet when upright.
             const GAP: f32 = 6.0;
@@ -872,7 +905,7 @@ or have permission to use."), 11.5, t::MUTED());
             let col = |n: f32| ((w - (n - 1.0) * GAP) / n).floor();
             let max_h = screen.height() - if wide { 110.0 } else { 160.0 };
             egui::Area::new(egui::Id::new("menu")).anchor(align, off).show(ctx, |ui| {
-                egui::Frame::NONE.fill(egui::Color32::from_rgba_unmultiplied(15, 22, 41, 246)).stroke(egui::Stroke::new(1.0, t::LINE2())).corner_radius(18.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                egui::Frame::NONE.fill(egui::Color32::from_black_alpha(240)).stroke(egui::Stroke::new(1.0, crate::screens::BUTTON)).corner_radius(18.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                     ui.set_width(w);
                     ui.spacing_mut().item_spacing = egui::vec2(GAP, 8.0);
                     ui.horizontal(|ui| {
@@ -978,6 +1011,7 @@ or have permission to use."), 11.5, t::MUTED());
             }
             Some("pad") => {
                 self.pad_mode = !self.pad_mode;
+                self.bar = !self.pad_mode; // it would cover the controller's buttons
                 self.menu = false;
                 self.pad.release();
                 if !self.pad_mode {
@@ -1068,11 +1102,17 @@ impl ApplicationHandler<()> for App {
                 return;
             }
         }
+        // A new one: the old one sent its fonts to the old window and wouldn't send them again
+        // (no text at all after coming back to the app).
+        self.ctx = new_ctx();
+        self.shots.reload();
+        self.scan_tex = None;
         self.egui_state = Some(egui_winit::State::new(self.ctx.clone(), egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, None));
         window.request_redraw();
     }
 
     fn suspended(&mut self, _el: &ActiveEventLoop) {
+        self.keep_picture(); // Android may end the app any time from here
         self.gfx = None;
         self.egui_state = None;
     }
